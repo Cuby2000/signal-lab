@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -23,6 +24,7 @@ import org.json.JSONObject;
 final class MarketFeeds {
     private static final String COINBASE = "https://api.exchange.coinbase.com/products/";
     private static final String NASDAQ = "https://api.nasdaq.com/api/quote/";
+    private static long nextCoinbaseRequest;
     private static final String BROWSER = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
         + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     private static final DateTimeFormatter HISTORY_DATE = DateTimeFormatter.ofPattern("MM/dd/uuuu", Locale.US);
@@ -30,12 +32,14 @@ final class MarketFeeds {
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.US);
     private final ConcurrentHashMap<Market, Long> archiveChecks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Market, Long> minuteBackfills = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Market, Long> dailyBackfills = new ConcurrentHashMap<>();
 
-    Readings collect(Market market, List<Bar> cached, int savedCount, long now) {
+    Readings collect(Market market, List<Bar> cached, List<Bar> daily, int savedCount, long now, boolean deep) {
         Readings inputs = new Readings();
         inputs.obtainedAt = now;
         try {
-            inputs.bars = market.crypto() ? cryptoBars(market, cached, now) : stockBars(market, cached, savedCount, now);
+            inputs.bars = market.crypto() ? cryptoBars(market, cached, now, deep) :
+                stockBars(market, cached, deep ? savedCount : market.historyLimit(), now);
             if (inputs.bars.size() < LearningModel.WARMUP + 1) throw new IOException("Insufficient bars");
         } catch (Exception error) {
             inputs.bars = null;
@@ -47,14 +51,20 @@ final class MarketFeeds {
         } catch (Exception error) {
             inputs.issues.add("Quote feed is temporarily unavailable.");
         }
-        if (!market.crypto()) {
+        if (market.crypto()) {
+            try {
+                inputs.daily = dailyCandles(market, daily, now, deep);
+            } catch (Exception ignored) {
+                // Minute and hourly feeds are usable without the daily archive.
+            }
+        } else {
             try {
                 inputs.intraday = stockChart(market, now);
             } catch (Exception error) {
                 inputs.issues.add("Intraday chart is temporarily unavailable.");
             }
             List<Bar> observed = inputs.bars == null ? cached : inputs.bars;
-            if (observed.size() >= 30 && savedCount < market.historyLimit() &&
+            if (deep && observed.size() >= 30 && savedCount < market.historyLimit() &&
                 now - archiveChecks.getOrDefault(market, 0L) >= 12 * Market.HOUR) {
                 archiveChecks.put(market, now);
                 try {
@@ -71,7 +81,7 @@ final class MarketFeeds {
         return market.crypto() ? cryptoQuote(market, bars) : stockQuote(market);
     }
 
-    List<Bar> minuteCandles(Market market, List<Bar> cached, long now) throws Exception {
+    List<Bar> minuteCandles(Market market, List<Bar> cached, long now, boolean deep) throws Exception {
         long end = now / 15_000 * 15_000;
         TreeMap<Long, Bar> additions = new TreeMap<>();
         boolean initial = cached.isEmpty();
@@ -81,7 +91,7 @@ final class MarketFeeds {
             long latest = cached.get(cached.size() - 1).at;
             long firstFetched = additions.firstKey();
             boolean fillGap = firstFetched > latest + Market.MINUTE;
-            if (fillGap || cached.size() < Market.MINUTE_HISTORY - 120) {
+            if (fillGap || (deep && cached.size() < Market.MINUTE_HISTORY - 120)) {
                 minuteBackfills.put(market, now);
                 long pageEnd = (fillGap ? firstFetched : oldest) - Market.MINUTE;
                 try {
@@ -98,12 +108,36 @@ final class MarketFeeds {
         return new ArrayList<>(additions.values());
     }
 
-    private static List<Bar> cryptoBars(Market market, List<Bar> cached, long now) throws Exception {
+    private List<Bar> dailyCandles(Market market, List<Bar> cached, long now, boolean deep) throws Exception {
+        long close = now / Market.DAY * Market.DAY;
+        TreeMap<Long, Bar> additions = new TreeMap<>();
+        boolean initial = cached.isEmpty();
+        if (initial || cached.get(cached.size() - 1).at < close) {
+            addCrypto(additions, market, close, now, Market.DAY, initial ? 295 : 18);
+        }
+        if (deep && cached.size() < Market.DAILY_HISTORY && now - dailyBackfills.getOrDefault(market, 0L) >= 12 * Market.MINUTE) {
+            dailyBackfills.put(market, now);
+            long earlier = initial ? additions.firstKey() : cached.get(0).at;
+            for (int i = 0; i < (initial ? 2 : 1); i++) {
+                try {
+                    addCrypto(additions, market, earlier - Market.DAY, now, Market.DAY, 295);
+                    long oldest = additions.firstKey();
+                    if (oldest >= earlier) break;
+                    earlier = oldest;
+                } catch (Exception ignored) {
+                    break;
+                }
+            }
+        }
+        return additions.isEmpty() ? null : new ArrayList<>(additions.values());
+    }
+
+    private static List<Bar> cryptoBars(Market market, List<Bar> cached, long now, boolean deep) throws Exception {
         long end = (now / Market.HOUR + 1) * Market.HOUR;
         TreeMap<Long, Bar> result = new TreeMap<>();
         for (Bar bar : cached) result.put(bar.at, bar);
         addCrypto(result, market, end, now);
-        int pages = 2;
+        int pages = deep ? 2 : 0;
         long later = 0;
         long gapEnd = 0;
         for (long time : result.descendingKeySet()) {
@@ -113,7 +147,7 @@ final class MarketFeeds {
             }
             later = time;
         }
-        if (gapEnd > 0) {
+        if (gapEnd > 0 && pages > 0) {
             try {
                 addCrypto(result, market, gapEnd, now);
                 pages--;
@@ -269,6 +303,7 @@ final class MarketFeeds {
     }
 
     static String request(String url) throws IOException {
+        if (url.startsWith(COINBASE)) waitForCoinbaseSlot();
         HttpURLConnection connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(7500);
@@ -293,6 +328,21 @@ final class MarketFeeds {
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private static void waitForCoinbaseSlot() throws IOException {
+        long wait;
+        synchronized (MarketFeeds.class) {
+            long now = System.nanoTime();
+            wait = Math.max(0, nextCoinbaseRequest - now);
+            nextCoinbaseRequest = now + wait + TimeUnit.MILLISECONDS.toNanos(230);
+        }
+        try {
+            TimeUnit.NANOSECONDS.sleep(wait);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Market request interrupted", interrupted);
         }
     }
 }

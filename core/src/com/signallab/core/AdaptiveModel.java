@@ -27,13 +27,16 @@ final class AdaptiveModel {
     Guess guess(double[] inputs) {
         double[] x = expand(inputs);
         double[] probabilities = {slow.predict(x), fast.predict(x), baseRate(), 0.5};
+        double[] shares = new double[probabilities.length];
         double weighted = 0, total = 0;
         for (int i = 0; i < probabilities.length; i++) {
             double weight = PRIOR[i] * Math.exp(-32 * (losses[i] - 0.25));
+            shares[i] = weight;
             weighted += weight * probabilities[i];
             total += weight;
         }
-        return new Guess(weighted / total, probabilities);
+        for (int i = 0; i < shares.length; i++) shares[i] /= total;
+        return new Guess(weighted / total, probabilities, shares);
     }
 
     void score(Guess guess, boolean up) {
@@ -76,10 +79,12 @@ final class AdaptiveModel {
     static final class Guess {
         final double probability;
         final double[] parts;
+        final double[] shares;
 
-        Guess(double probability, double[] parts) {
+        Guess(double probability, double[] parts, double[] shares) {
             this.probability = probability;
             this.parts = parts;
+            this.shares = shares;
         }
     }
 

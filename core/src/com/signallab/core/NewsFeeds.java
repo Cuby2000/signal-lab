@@ -68,6 +68,20 @@ public final class NewsFeeds {
         KEYWORDS.put(Market.AAPL, keywords("apple|aapl|iphone"));
         KEYWORDS.put(Market.NVDA, keywords("nvidia|nvda"));
         KEYWORDS.put(Market.SPY, keywords("s&p 500|s and p 500|spdr|spy|wall street|u\\.s\\. stocks|us stocks"));
+        KEYWORDS.put(Market.XRP, keywords("ripple|xrp"));
+        KEYWORDS.put(Market.DOGE, keywords("dogecoin|doge"));
+        KEYWORDS.put(Market.ADA, keywords("cardano"));
+        KEYWORDS.put(Market.LINK, keywords("chainlink"));
+        KEYWORDS.put(Market.AVAX, keywords("avalanche|avax"));
+        KEYWORDS.put(Market.LTC, keywords("litecoin"));
+        KEYWORDS.put(Market.BCH, keywords("bitcoin cash|bch"));
+        KEYWORDS.put(Market.MSFT, keywords("microsoft|msft"));
+        KEYWORDS.put(Market.GOOGL, keywords("alphabet|google|googl"));
+        KEYWORDS.put(Market.AMZN, keywords("amazon|amzn"));
+        KEYWORDS.put(Market.META, keywords("meta platforms|facebook|instagram|whatsapp|meta stock"));
+        KEYWORDS.put(Market.TSLA, keywords("tesla|tsla"));
+        KEYWORDS.put(Market.AMD, keywords("amd|advanced micro devices"));
+        KEYWORDS.put(Market.QQQ, keywords("nasdaq.100|nasdaq 100|qqq|invesco"));
     }
 
     private long officialsChecked;

@@ -449,6 +449,13 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
 }
 .replay-trial .batch-head h3 { font-size: 12px; }
 .replay-trial .batch-head > span { font-size: 10px; color: var(--muted); font-weight: 750; }
+.trial-decision { border-top: 1px solid #e9def8; margin-top: 8px; padding: 8px 0 5px; }
+.trial-decision summary { color: #443078; font-size: 11px; cursor: pointer; font-weight: 800; }
+.trial-decision-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+.trial-decision h4 { font-size: 10px; padding-bottom: 4px; }
+.trial-detail-row { font-size: 9px; display: flex; justify-content: space-between; gap: 5px; padding: 3px 0; }
+.trial-detail-row strong { font-variant-numeric: tabular-nums; text-align: right; }
+.trial-decision p { font-size: 10px; margin-top: 6px; line-height: 1.4; color: var(--muted); }
 .trial-values { display: grid; grid-template-columns: 1.13fr 1fr 1fr; gap: 7px; margin: 9px 0 3px; }
 .trial-values > div { min-width: 0; }
 .trial-values small, .trial-values strong, .trial-values span { display: block; }

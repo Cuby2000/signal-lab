@@ -4,13 +4,24 @@ import com.signallab.core.Market.Bar;
 import com.signallab.core.Market.Headline;
 import com.signallab.core.Market.Readings;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.BufferedInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -18,11 +29,21 @@ import org.json.JSONObject;
 public final class ForecastEngine {
     private static final int STATE_VERSION = 1;
     public static final int MAX_TRAINING_FILE_BYTES = TrainingArchive.MAX_FILE_BYTES;
-    public static final int MAX_LEARNING_BACKUP_BYTES = 24 * 1024 * 1024;
+    public static final int MAX_LEARNING_BACKUP_BYTES = 64 * 1024 * 1024;
 
     public interface Store {
         String read() throws IOException;
         void write(String value) throws IOException;
+    }
+
+    public interface MarketStore extends Store {
+        boolean hasMarkets() throws IOException, JSONException;
+        String readMarket(Market market) throws IOException;
+        void writeMarkets(Set<Market> markets, MarketEncoder encoder) throws IOException, JSONException;
+    }
+
+    public interface MarketEncoder {
+        String encode(Market market) throws JSONException;
     }
 
     private final Store store;
@@ -49,6 +70,7 @@ public final class ForecastEngine {
     private long importRevision;
     private long lastTrainingAttempt;
     private boolean stateReadable = true;
+    private boolean partitioned;
     private String notice = "";
     private String trainingNote = "";
 
@@ -56,8 +78,19 @@ public final class ForecastEngine {
         this.store = store;
         for (Market market : Market.values()) live.put(market, new InstrumentState(market));
         try {
-            String raw = store.read();
-            if (raw != null && !raw.isEmpty()) loadState(decodeState(raw));
+            if (store instanceof MarketStore && ((MarketStore) store).hasMarkets()) {
+                MarketStore parts = (MarketStore) store;
+                EnumMap<Market, InstrumentState> loaded = new EnumMap<>(Market.class);
+                for (Market market : Market.values()) {
+                    String raw = parts.readMarket(market);
+                    if (raw != null) loaded.put(market, InstrumentState.read(market, new JSONObject(raw)));
+                }
+                loadState(loaded);
+                partitioned = true;
+            } else {
+                String raw = store.read();
+                if (raw != null && !raw.isEmpty()) loadState(decodeState(raw));
+            }
         } catch (IOException | JSONException error) {
             stateReadable = false;
             notice = "Saved learning could not be read. Restore a compatible backup to resume learning.";
@@ -69,9 +102,72 @@ public final class ForecastEngine {
         return encodeState(live);
     }
 
+    public synchronized void exportLearning(OutputStream output) throws IOException, JSONException {
+        if (!stateReadable) throw new IOException("Saved learning is unavailable");
+        try (ZipOutputStream backup = new ZipOutputStream(output)) {
+            backup.putNextEntry(new ZipEntry("signal-lab-learning-v1"));
+            JSONArray catalog = new JSONArray();
+            for (Market market : Market.values()) catalog.put(market.name() + ".json");
+            backup.write(catalog.toString().getBytes(StandardCharsets.UTF_8));
+            backup.closeEntry();
+            for (Market market : Market.values()) {
+                backup.putNextEntry(new ZipEntry(market.name() + ".json"));
+                backup.write(live.get(market).json().toString().getBytes(StandardCharsets.UTF_8));
+                backup.closeEntry();
+            }
+        }
+    }
+
+    public void restoreLearning(InputStream input) throws IOException, JSONException {
+        BufferedInputStream buffered = new BufferedInputStream(input);
+        buffered.mark(2);
+        int first = buffered.read();
+        int second = buffered.read();
+        buffered.reset();
+        if (first != 'P' || second != 'K') {
+            restoreLearning(MarketFileStore.readText(buffered, MAX_LEARNING_BACKUP_BYTES));
+            return;
+        }
+        EnumMap<Market, InstrumentState> restored = new EnumMap<>(Market.class);
+        try (ZipInputStream zip = new ZipInputStream(buffered)) {
+            ZipEntry header = zip.getNextEntry();
+            if (header == null || !"signal-lab-learning-v1".equals(header.getName())) {
+                throw new IOException("Incompatible learning backup");
+            }
+            JSONArray markets = new JSONArray(MarketFileStore.readText(zip, 4096));
+            Set<Market> expected = EnumSet.noneOf(Market.class);
+            for (int i = 0; i < markets.length(); i++) {
+                Market market = backupMarket(markets.getString(i));
+                if (market == null || !expected.add(market)) throw new IOException("Unexpected market in learning backup");
+            }
+            ZipEntry entry;
+            for (int left = MAX_LEARNING_BACKUP_BYTES; (entry = zip.getNextEntry()) != null;) {
+                Market market = backupMarket(entry.getName());
+                if (market == null || !expected.remove(market)) throw new IOException("Unexpected market in learning backup");
+                String raw = MarketFileStore.readText(zip, Math.min(left, 12 * 1024 * 1024));
+                left -= raw.getBytes(StandardCharsets.UTF_8).length;
+                restored.put(market, InstrumentState.read(market, new JSONObject(raw)));
+            }
+            if (!expected.isEmpty()) throw new IOException("Incomplete learning backup");
+        }
+        if (restored.isEmpty()) throw new IOException("Learning backup contains no markets");
+        for (Market market : Market.values()) restored.putIfAbsent(market, new InstrumentState(market));
+        restoreStates(restored);
+    }
+
+    private static Market backupMarket(String name) {
+        for (Market market : Market.values()) {
+            if ((market.name() + ".json").equals(name)) return market;
+        }
+        return null;
+    }
+
     public synchronized void restoreLearning(String backup) throws IOException, JSONException {
-        EnumMap<Market, InstrumentState> restored = decodeState(backup);
-        store.write(encodeState(restored));
+        restoreStates(decodeState(backup));
+    }
+
+    private synchronized void restoreStates(EnumMap<Market, InstrumentState> restored) throws IOException, JSONException {
+        persist(restored, restored.keySet());
         loadState(restored);
         stateRevision++;
         stateReadable = true;
@@ -93,22 +189,23 @@ public final class ForecastEngine {
         if (!stateReadable) throw new IOException("Restore saved learning before importing data");
         TrainingArchive.Imported imported = TrainingArchive.parse(contents, System.currentTimeMillis());
         EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
-        boolean changed = false;
+        Set<Market> changed = EnumSet.noneOf(Market.class);
         for (Market market : Market.values()) {
-            if (!imported.regular.containsKey(market) && !imported.minute.containsKey(market)) continue;
+            if (!imported.regular.containsKey(market) && !imported.minute.containsKey(market) && !imported.daily.containsKey(market)) continue;
             InstrumentState copy = InstrumentState.read(market, live.get(market).json());
             boolean regular = copy.importTraining(imported.regular.getOrDefault(market, Collections.emptyList()), false);
             boolean minute = copy.importTraining(imported.minute.getOrDefault(market, Collections.emptyList()), true);
-            if (regular || minute) {
+            boolean daily = copy.importDaily(imported.daily.getOrDefault(market, Collections.emptyList()));
+            if (regular || minute || daily) {
                 next.put(market, copy);
-                changed = true;
+                changed.add(market);
             }
         }
-        if (!changed) {
+        if (changed.isEmpty()) {
             trainingNote = "These candles are already in the training archive.";
             return;
         }
-        store.write(encodeState(next));
+        persist(next, changed);
         live.putAll(next);
         importRevision++;
         trainingNote = "Historical candles imported.";
@@ -157,28 +254,22 @@ public final class ForecastEngine {
         try {
             int examples = 0;
             long now = System.currentTimeMillis();
-            EnumMap<Market, EnumMap<Horizon, HistoricalTraining>> results = new EnumMap<>(Market.class);
             for (Market market : Market.values()) {
                 InstrumentState instrument = source.get(market);
-                ReplaySeries series = null;
-                ReplaySeries minuteSeries = null;
+                Map<Long, ReplaySeries> datasets = new HashMap<>();
                 EnumMap<Horizon, HistoricalTraining> updated = new EnumMap<>(Horizon.class);
                 for (HorizonState state : instrument.horizons.values()) {
                     batch.focus(market, state.horizon);
                     List<Bar> bars = instrument.trainingBars(state.horizon);
                     String status = state.training.status(bars, state.horizon);
                     if (state.training.needed(bars, state.horizon) || (rebuild && bars.size() > LearningModel.WARMUP + state.horizon.bars)) {
-                        if (state.horizon.minute && minuteSeries == null) {
-                            minuteSeries = new ReplaySeries(true, true, bars, instrument.timeline);
-                        }
-                        if (!state.horizon.minute && series == null) {
-                            series = new ReplaySeries(market.crypto(), bars, instrument.timeline);
-                        }
+                        ReplaySeries series = datasets.computeIfAbsent(state.horizon.step,
+                            step -> new ReplaySeries(step, bars, instrument.timeline));
                         HistoricalTraining copy = state.training.copy();
                         if (rebuild) copy.restart();
                         int windows = 0;
                         while (copy.needed(bars, state.horizon)) {
-                            windows += copy.replay(state.horizon, state.horizon.minute ? minuteSeries : series, now, batch);
+                            windows += copy.replay(state.horizon, series, now, batch);
                         }
                         copy.finishedBatch(windows, batch.currentLessons());
                         examples += windows;
@@ -187,41 +278,43 @@ public final class ForecastEngine {
                     }
                     batch.completedHorizon(status);
                 }
-                if (!updated.isEmpty()) results.put(market, updated);
+                if (!updated.isEmpty() && !checkpoint(revision, imported, market, updated, batch)) {
+                    batch.phase("superseded");
+                    return;
+                }
             }
-            commitTraining(revision, imported, results, examples, batch);
+            finishTraining(revision, imported, examples, batch);
         } catch (Exception error) {
             synchronized (this) {
                 if (stateRevision == revision && importRevision == imported) {
-                    trainingNote = "The batch could not be saved. Previous learning is available.";
+                    trainingNote = "Training was interrupted. Completed checkpoints are saved.";
                 }
             }
             batch.phase("failed");
         }
     }
 
-    private synchronized void commitTraining(long revision, long imported,
-            EnumMap<Market, EnumMap<Horizon, HistoricalTraining>> results, int examples, TrainingProgress batch)
+    private synchronized boolean checkpoint(long revision, long imported, Market market,
+            EnumMap<Horizon, HistoricalTraining> results, TrainingProgress batch)
             throws IOException, JSONException {
+        if (revision != stateRevision || imported != importRevision) return false;
+        InstrumentState previous = live.get(market);
+        results.entrySet().removeIf(entry -> !previous.horizons.get(entry.getKey()).training.sameArchive(entry.getValue()));
+        if (results.isEmpty()) return true;
+        batch.phase("saving");
+        InstrumentState updated = previous.withTraining(results);
+        EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
+        next.put(market, updated);
+        persist(next, EnumSet.of(market));
+        live.put(market, updated);
+        batch.saved();
+        return true;
+    }
+
+    private synchronized void finishTraining(long revision, long imported, int examples, TrainingProgress batch) {
         if (revision != stateRevision || imported != importRevision) {
             batch.phase("superseded");
             return;
-        }
-        if (!results.isEmpty()) {
-            for (Market market : results.keySet()) {
-                for (Horizon horizon : results.get(market).keySet()) {
-                    if (!live.get(market).horizons.get(horizon).training.sameArchive(results.get(market).get(horizon))) {
-                        trainingNote = "More history arrived during training. The next batch can use it.";
-                        batch.phase("superseded");
-                        return;
-                    }
-                }
-            }
-            batch.phase("saving");
-            EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
-            for (Market market : results.keySet()) next.put(market, live.get(market).withTraining(results.get(market)));
-            store.write(encodeState(next));
-            live.putAll(next);
         }
         trainingNote = examples > 0 ? "Last batch learned from " + batch.lessons() + " chart windows."
             : "See Data readiness for the status of each market and horizon.";
@@ -229,6 +322,10 @@ public final class ForecastEngine {
     }
 
     public synchronized CompletableFuture<Void> refreshMinutes(String symbol) {
+        return refreshMinutes(symbol, true);
+    }
+
+    public synchronized CompletableFuture<Void> refreshMinutes(String symbol, boolean deep) {
         if (!stateReadable) return CompletableFuture.completedFuture(null);
         if (minuteRefresh != null && !minuteRefresh.isDone()) return minuteRefresh;
         long now = System.currentTimeMillis();
@@ -241,7 +338,7 @@ public final class ForecastEngine {
             List<Bar> cached = live.get(market).minuteBars;
             requests.put(market, CompletableFuture.supplyAsync(() -> {
                 try {
-                    return feeds.minuteCandles(market, cached, now);
+                    return feeds.minuteCandles(market, cached, now, deep);
                 } catch (Exception unavailable) {
                     return null;
                 }
@@ -256,16 +353,16 @@ public final class ForecastEngine {
     private synchronized void saveMinutes(EnumMap<Market, CompletableFuture<List<Bar>>> requests, long revision) {
         if (revision != stateRevision) return;
         EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
-        boolean changed = false;
+        Set<Market> changed = EnumSet.noneOf(Market.class);
         try {
             long now = System.currentTimeMillis();
             for (Market market : requests.keySet()) {
                 InstrumentState prior = live.get(market);
                 InstrumentState updated = prior.withMinuteCandles(requests.get(market).join(), now);
                 next.put(market, updated);
-                changed |= prior.minuteBars != updated.minuteBars;
+                if (prior.minuteBars != updated.minuteBars) changed.add(market);
             }
-            if (changed) store.write(encodeState(next));
+            if (!changed.isEmpty()) persist(next, changed);
             live.putAll(next);
         } catch (IOException | JSONException failure) {
             notice = "The latest minute candles could not be saved.";
@@ -273,6 +370,10 @@ public final class ForecastEngine {
     }
 
     public synchronized CompletableFuture<Void> refresh(boolean manual) {
+        return refresh(manual, true);
+    }
+
+    public synchronized CompletableFuture<Void> refresh(boolean manual, boolean deep) {
         if (!stateReadable) return CompletableFuture.completedFuture(null);
         CompletableFuture<Void> currentNews = refreshNews(manual);
         if (active != null && !active.isDone()) return active;
@@ -286,22 +387,23 @@ public final class ForecastEngine {
             InstrumentState previous = live.get(market);
             List<Bar> cached = previous.bars;
             int savedCount = previous.trainingBars().size();
-            futures.add(CompletableFuture.supplyAsync(() -> feeds.collect(market, cached, savedCount, System.currentTimeMillis()), workers)
-                .thenCombine(currentNews, (result, ignored) -> {
-                    commit(market, result, revision);
-                    return null;
-                }));
+            futures.add(CompletableFuture.supplyAsync(() -> feeds.collect(market, cached, previous.dailyBars,
+                savedCount, System.currentTimeMillis(), deep), workers).thenAccept(result -> commit(market, result, revision)));
         }
         active = CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]));
-        return active;
+        return CompletableFuture.allOf(active, currentNews);
     }
 
     public synchronized void pollQuotes() {
+        pollQuotes(true);
+    }
+
+    public synchronized void pollQuotes(boolean deep) {
         refreshNews(false);
         if (active != null && !active.isDone()) return;
         long now = System.currentTimeMillis();
         if (now - lastAttempt >= 12 * 60_000L) {
-            refresh(false);
+            refresh(false, deep);
             return;
         }
         if (now - lastQuotePoll < 45_000 && now >= lastQuotePoll) return;
@@ -343,7 +445,7 @@ public final class ForecastEngine {
     private synchronized void saveNews(EnumMap<Market, CompletableFuture<List<Headline>>> batches, long revision) {
         if (revision != stateRevision) return;
         EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
-        boolean changed = false;
+        Set<Market> changed = EnumSet.noneOf(Market.class);
         long now = System.currentTimeMillis();
         for (Market market : Market.values()) {
             InstrumentState previous = live.get(market);
@@ -357,13 +459,13 @@ public final class ForecastEngine {
                 previous.newsCheckedAt = now;
                 previous.newsUnavailable = false;
             } else {
-                changed = true;
+                    changed.add(market);
                 next.put(market, updated);
             }
         }
-        if (!changed) return;
+        if (changed.isEmpty()) return;
         try {
-            store.write(encodeState(next));
+            persist(next, changed);
             live.putAll(next);
         } catch (IOException | JSONException error) {
             notice = "New headlines could not be saved. Previous news is available.";
@@ -398,11 +500,21 @@ public final class ForecastEngine {
             updated.apply(data, System.currentTimeMillis());
             EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
             next.put(market, updated);
-            store.write(encodeState(next));
+            persist(next, EnumSet.of(market));
             live.put(market, updated);
             notice = "";
         } catch (IOException | JSONException error) {
             notice = "The latest refresh could not be saved. Previous results are still available.";
+        }
+    }
+
+    private void persist(EnumMap<Market, InstrumentState> next, Set<Market> changed) throws IOException, JSONException {
+        if (store instanceof MarketStore) {
+            ((MarketStore) store).writeMarkets(partitioned ? changed : next.keySet(),
+                market -> next.get(market).json().toString());
+            partitioned = true;
+        } else {
+            store.write(encodeState(next));
         }
     }
 
@@ -440,6 +552,10 @@ public final class ForecastEngine {
     }
 
     public synchronized String snapshot(boolean demo) throws JSONException {
+        return snapshot(demo, Market.BTC.name());
+    }
+
+    public synchronized String snapshot(boolean demo, String focus) throws JSONException {
         long now = System.currentTimeMillis();
         if (demo && (sample.isEmpty() || now / Market.MINUTE != demoAt / Market.MINUTE)) {
             for (Market market : Market.values()) sample.put(market, Demo.build(market, now));
@@ -447,7 +563,7 @@ public final class ForecastEngine {
         }
         JSONArray markets = new JSONArray();
         for (InstrumentState instrument : (demo ? sample : live).values()) {
-            markets.put(instrument.view(now));
+            markets.put(instrument.view(now, instrument.market.name().equals(focus)));
         }
         return new JSONObject().put("mode", demo ? "demo" : "live").put("now", now)
             .put("checkedAt", demo ? demoAt : lastAttempt).put("markets", markets)

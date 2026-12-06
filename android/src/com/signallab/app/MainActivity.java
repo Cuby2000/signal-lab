@@ -74,6 +74,11 @@ public final class MainActivity extends Activity {
         emit("signal-lab-connectivity");
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (AndroidRuntime.keepTraining(this) && !TrainingService.running()) startTrainingService(false);
+    }
+
     @Override protected void onStop() {
         if (monitoringConnection) {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(connection);
@@ -115,10 +120,10 @@ public final class MainActivity extends Activity {
     private void exportData(Uri file, boolean training) {
         try {
             ForecastEngine engine = AndroidRuntime.engine(this);
-            String json = training ? engine.exportTrainingData() : engine.exportLearning();
             try (OutputStream output = getContentResolver().openOutputStream(file, "wt")) {
                 if (output == null) throw new IOException("Could not open backup destination");
-                output.write(json.getBytes(StandardCharsets.UTF_8));
+                if (training) output.write(engine.exportTrainingData().getBytes(StandardCharsets.UTF_8));
+                else engine.exportLearning(output);
             }
             backupResult(training ? "Training data saved." : "Learning backup saved.", false);
         } catch (IOException | JSONException | SecurityException error) {
@@ -127,21 +132,20 @@ public final class MainActivity extends Activity {
     }
 
     private void importData(Uri file, boolean training) {
-        try (InputStream input = getContentResolver().openInputStream(file);
-             ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+        try (InputStream input = getContentResolver().openInputStream(file)) {
             if (input == null) throw new IOException("Could not open backup");
-            int limit = training ? ForecastEngine.MAX_TRAINING_FILE_BYTES : ForecastEngine.MAX_LEARNING_BACKUP_BYTES;
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                if (bytes.size() + read > limit) {
-                    throw new IOException("File exceeds size limit");
-                }
-                bytes.write(buffer, 0, read);
-            }
             ForecastEngine engine = AndroidRuntime.engine(this);
-            if (training) engine.importTrainingData(bytes.toString("UTF-8"));
-            else engine.restoreLearning(bytes.toString("UTF-8"));
+            if (training) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                for (int read; (read = input.read(buffer)) != -1;) {
+                    if (bytes.size() > ForecastEngine.MAX_TRAINING_FILE_BYTES - read) throw new IOException("File exceeds size limit");
+                    bytes.write(buffer, 0, read);
+                }
+                engine.importTrainingData(bytes.toString("UTF-8"));
+            } else {
+                engine.restoreLearning(input);
+            }
             backupResult(training ? "Training candles added." : "Learning restored.", true);
         } catch (IOException | JSONException | SecurityException error) {
             backupResult(training ? "Could not import the selected training file." :
@@ -168,9 +172,9 @@ public final class MainActivity extends Activity {
     private void pickLearningFile(int request) {
         boolean export = request == EXPORT_LEARNING || request == EXPORT_TRAINING;
         Intent picker = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/json" : "*/*");
+            .addCategory(Intent.CATEGORY_OPENABLE).setType(export ? (request == EXPORT_TRAINING ? "application/json" : "application/zip") : "*/*");
         if (export) picker.putExtra(Intent.EXTRA_TITLE, request == EXPORT_TRAINING ?
-            "SignalLab-training.json" : "SignalLab-learning.json");
+            "SignalLab-training.json" : "SignalLab-learning.zip");
         try {
             startActivityForResult(picker, request);
         } catch (ActivityNotFoundException ignored) {
@@ -179,19 +183,24 @@ public final class MainActivity extends Activity {
     }
 
     private void setContinuous(boolean enabled) {
+        AndroidRuntime.setKeepTraining(this, enabled);
         Intent service = new Intent(this, TrainingService.class);
         if (!enabled) {
             stopService(service);
             return;
         }
+        startTrainingService(true);
+    }
+
+    private void startTrainingService(boolean interactive) {
         try {
-            startForegroundService(service);
-            if (Build.VERSION.SDK_INT >= 33 &&
+            startForegroundService(new Intent(this, TrainingService.class));
+            if (interactive && Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, TRAINING_NOTIFICATIONS);
             }
         } catch (RuntimeException error) {
-            backupResult("Android could not start a continuous training session.", false);
+            if (interactive) backupResult("Android will use scheduled training until a continuous session can start.", false);
         }
     }
 
@@ -240,28 +249,28 @@ public final class MainActivity extends Activity {
     }
 
     public final class Bridge {
-        @JavascriptInterface public String snapshot(boolean demo) {
+        @JavascriptInterface public String snapshot(boolean demo, String focus) {
             try {
-                return AndroidRuntime.engine(MainActivity.this).snapshot(demo);
+                return AndroidRuntime.engine(MainActivity.this).snapshot(demo, focus);
             } catch (JSONException error) {
                 throw new IllegalStateException("Could not read market workspace", error);
             }
         }
 
-        @JavascriptInterface public String refresh() {
+        @JavascriptInterface public String refresh(String focus) {
             ForecastEngine engine = AndroidRuntime.engine(MainActivity.this);
-            if (online()) engine.refresh(true);
-            return snapshot(false);
+            if (online()) engine.refresh(true, AndroidRuntime.allowBackfill(MainActivity.this));
+            return snapshot(false, focus);
         }
 
-        @JavascriptInterface public String pollQuotes() {
-            if (online()) AndroidRuntime.engine(MainActivity.this).pollQuotes();
-            return snapshot(false);
+        @JavascriptInterface public String pollQuotes(String focus) {
+            if (online()) AndroidRuntime.engine(MainActivity.this).pollQuotes(AndroidRuntime.allowBackfill(MainActivity.this));
+            return snapshot(false, focus);
         }
 
-        @JavascriptInterface public String refreshNews() {
+        @JavascriptInterface public String refreshNews(String focus) {
             if (online()) AndroidRuntime.engine(MainActivity.this).refreshNews(true);
-            return snapshot(false);
+            return snapshot(false, focus);
         }
 
         @JavascriptInterface public boolean online() {
@@ -280,15 +289,31 @@ public final class MainActivity extends Activity {
             return TrainingService.running();
         }
 
+        @JavascriptInterface public boolean keepTraining() {
+            return AndroidRuntime.keepTraining(MainActivity.this);
+        }
+
+        @JavascriptInterface public long lastTrainingCycle() {
+            return AndroidRuntime.lastCycle(MainActivity.this);
+        }
+
+        @JavascriptInterface public boolean meteredHistory() {
+            return AndroidRuntime.meteredHistory(MainActivity.this);
+        }
+
+        @JavascriptInterface public void setMeteredHistory(boolean enabled) {
+            AndroidRuntime.setMeteredHistory(MainActivity.this, enabled);
+        }
+
         @JavascriptInterface public void setContinuousTraining(boolean enabled) {
             runOnUiThread(() -> setContinuous(enabled));
         }
 
-        @JavascriptInterface public String refreshMinutes(String symbol) {
+        @JavascriptInterface public String refreshMinutes(String symbol, String focus) {
             ForecastEngine engine = AndroidRuntime.engine(MainActivity.this);
-            if (AndroidRuntime.online(MainActivity.this)) engine.refreshMinutes(symbol.isEmpty() ? null : symbol);
+            if (online()) engine.refreshMinutes(symbol.isEmpty() ? null : symbol, AndroidRuntime.allowBackfill(MainActivity.this));
             try {
-                return engine.snapshot(false);
+                return engine.snapshot(false, focus);
             } catch (JSONException error) {
                 throw new IllegalStateException("Could not read minute data", error);
             }

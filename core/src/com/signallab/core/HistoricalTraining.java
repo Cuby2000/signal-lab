@@ -47,7 +47,8 @@ final class HistoricalTraining {
 
     private boolean olderCoverage(List<Bar> bars, Horizon horizon) {
         return walk != null && walk.caughtUp && bars.get(0).at < walk.oldest
-            - (horizon.minute ? 4 * Market.HOUR : horizon.crypto ? 96 * Market.HOUR : 90 * Market.DAY);
+            - (horizon.minute ? 4 * Market.HOUR : horizon.daily ? 60 * Market.DAY :
+                horizon.crypto ? 96 * Market.HOUR : 90 * Market.DAY);
     }
 
     int replay(Horizon horizon, ReplaySeries series, long now, TrainingProgress batch) throws JSONException {
@@ -79,7 +80,7 @@ final class HistoricalTraining {
             double baseline = guess.parts[2];
             boolean evaluate = walk.trials >= WARMUP_CHECKS;
             int target = reference + horizon.bars;
-            batch.guess(series, reference, horizon.target(anchor.at), guess.probability, news.count);
+            batch.guess(series, reference, horizon.target(anchor.at), guess, features, news.count);
             Bar close = series.bars.get(target);
             batch.reveal(close.close, evaluate ? guess.probability : Double.NaN, legacy, baseline);
             if (close.close != anchor.close) {
@@ -92,6 +93,7 @@ final class HistoricalTraining {
                 walk.legacy.learnTrial(features, anchor, close, legacy);
             }
             learned = learnThrough(series, horizon, learned, target, batch);
+            batch.updated(walk.adaptive.guess(features).probability);
             walk.cursor = close.at;
             walk.trials++;
             reference = target;

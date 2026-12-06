@@ -14,7 +14,7 @@ final class TrainingProgress {
     private final List<Run> runs = new ArrayList<>();
     private String phase;
     private long ended;
-    private int completed, examples, scored, trained, skipped;
+    private int completed, examples, scored, trained, skipped, checkpoints;
     private double modelError, legacyError, baselineError;
     private Run current;
     private Trial trial;
@@ -49,8 +49,16 @@ final class TrainingProgress {
         return trained;
     }
 
-    synchronized void guess(ReplaySeries series, int reference, long target, double up, int news) {
-        trial = new Trial(current.market, current.horizon, series, reference, target, up, news);
+    synchronized void saved() {
+        checkpoints++;
+    }
+
+    synchronized void guess(ReplaySeries series, int reference, long target, AdaptiveModel.Guess guess, double[] inputs, int news) {
+        trial = new Trial(current.market, current.horizon, series, reference, target, guess, inputs, news);
+    }
+
+    synchronized void updated(double probability) {
+        if (trial != null) trial.updated = probability;
     }
 
     synchronized void reveal(double close, double model, double legacy, double baseline) {
@@ -101,7 +109,7 @@ final class TrainingProgress {
         return new JSONObject().put("started", started).put("phase", phase).put("elapsed", elapsed)
             .put("market", current == null ? "" : current.market).put("horizon", current == null ? "" : current.horizon)
             .put("completed", completed).put("total", total).put("examples", examples).put("scored", scored)
-            .put("trained", trained).put("skipped", skipped)
+            .put("trained", trained).put("skipped", skipped).put("checkpoints", checkpoints)
             .put("meanError", scored == 0 ? JSONObject.NULL : modelError / scored)
             .put("legacyError", scored == 0 ? JSONObject.NULL : legacyError / scored)
             .put("baselineError", scored == 0 ? JSONObject.NULL : baselineError / scored)
@@ -136,10 +144,13 @@ final class TrainingProgress {
         final String market, horizon;
         final long referenceAt, target;
         final double reference, up;
+        final double[] parts, shares, inputs;
         final int news;
         double revealed;
+        double updated = Double.NaN;
 
-        Trial(String market, String horizon, ReplaySeries series, int index, long target, double up, int news) {
+        Trial(String market, String horizon, ReplaySeries series, int index, long target, AdaptiveModel.Guess guess,
+              double[] inputs, int news) {
             this.market = market;
             this.horizon = horizon;
             this.series = series;
@@ -147,7 +158,10 @@ final class TrainingProgress {
             this.referenceAt = series.bars.get(index).at;
             this.reference = series.bars.get(index).close;
             this.target = target;
-            this.up = up;
+            this.up = guess.probability;
+            this.parts = guess.parts;
+            this.shares = guess.shares;
+            this.inputs = inputs;
             this.news = news;
         }
 
@@ -155,7 +169,10 @@ final class TrainingProgress {
             return new JSONObject().put("market", market).put("horizon", horizon)
                 .put("graph", LearningModel.vector(series == null ? graph : series.graphThrough(index))).put("referenceAt", referenceAt)
                 .put("reference", reference).put("target", target).put("up", up).put("news", news)
-                .put("revealed", revealed > 0 ? revealed : JSONObject.NULL);
+                .put("revealed", revealed > 0 ? revealed : JSONObject.NULL)
+                .put("parts", LearningModel.vector(parts)).put("shares", LearningModel.vector(shares))
+                .put("inputs", LearningModel.vector(inputs))
+                .put("updated", Double.isFinite(updated) ? updated : JSONObject.NULL);
         }
 
         void detach() {

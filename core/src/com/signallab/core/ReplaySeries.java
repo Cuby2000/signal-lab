@@ -16,9 +16,13 @@ final class ReplaySeries {
     }
 
     ReplaySeries(boolean crypto, boolean minute, List<Bar> bars, NewsTimeline timeline) {
+        this(crypto ? (minute ? Market.MINUTE : Market.HOUR) : 0, bars, timeline);
+    }
+
+    ReplaySeries(long step, List<Bar> bars, NewsTimeline timeline) {
         this.bars = bars;
         this.timeline = timeline;
-        this.minute = minute;
+        this.minute = step == Market.MINUTE;
         technical = new double[bars.size()][];
         consecutive = new int[bars.size()];
         featureWindow = new int[bars.size()];
@@ -28,10 +32,10 @@ final class ReplaySeries {
         }
         for (int i = 1; i < bars.size(); i++) {
             long previous = bars.get(i - 1).at;
-            long expected = crypto ? previous + (minute ? Market.MINUTE : Market.HOUR) : Sessions.nextClose(previous);
+            long expected = step > 0 ? previous + step : Sessions.nextClose(previous);
             Bar bar = bars.get(i);
             // A discontinuity at an equity open can be an unadjusted corporate action.
-            double gap = crypto ? 0 : Math.abs(Math.log(bar.open / bars.get(i - 1).close));
+            double gap = step > 0 ? 0 : Math.abs(Math.log(bar.open / bars.get(i - 1).close));
             boolean follows = bar.at == expected;
             consecutive[i] = follows ? consecutive[i - 1] + 1 : 1;
             featureWindow[i] = follows && gap < 0.35 ? featureWindow[i - 1] + 1 : 1;

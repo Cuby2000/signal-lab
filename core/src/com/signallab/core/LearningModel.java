@@ -33,7 +33,7 @@ final class LearningModel {
     }
 
     static LearningModel fit(Horizon horizon, List<Bar> bars, int limit, NewsTimeline news) {
-        return fit(horizon, new ReplaySeries(horizon.crypto, horizon.minute, bars, news), limit);
+        return fit(horizon, new ReplaySeries(horizon.step, bars, news), limit);
     }
 
     static LearningModel fit(Horizon horizon, ReplaySeries series, int limit) {

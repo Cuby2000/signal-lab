@@ -12,7 +12,21 @@ public enum Market {
     AAPL("Apple", "stock", "stocks", "Apple AAPL stock", "Nasdaq"),
     NVDA("NVIDIA", "stock", "stocks", "Nvidia NVDA stock", "Nasdaq"),
     SOL("Solana", "crypto", "SOL-USD", "Solana SOL crypto", "Coinbase Exchange"),
-    SPY("S&P 500 ETF", "stock", "etf", "S&P 500 SPY ETF", "Nasdaq");
+    SPY("S&P 500 ETF", "stock", "etf", "S&P 500 SPY ETF", "Nasdaq"),
+    XRP("XRP", "crypto", "XRP-USD", "XRP OR Ripple crypto", "Coinbase Exchange"),
+    DOGE("Dogecoin", "crypto", "DOGE-USD", "dogecoin OR DOGE crypto", "Coinbase Exchange"),
+    ADA("Cardano", "crypto", "ADA-USD", "Cardano OR ADA crypto", "Coinbase Exchange"),
+    LINK("Chainlink", "crypto", "LINK-USD", "Chainlink crypto", "Coinbase Exchange"),
+    AVAX("Avalanche", "crypto", "AVAX-USD", "Avalanche OR AVAX crypto", "Coinbase Exchange"),
+    LTC("Litecoin", "crypto", "LTC-USD", "Litecoin crypto", "Coinbase Exchange"),
+    BCH("Bitcoin Cash", "crypto", "BCH-USD", "Bitcoin Cash OR BCH crypto", "Coinbase Exchange"),
+    MSFT("Microsoft", "stock", "stocks", "Microsoft MSFT stock", "Nasdaq"),
+    GOOGL("Alphabet", "stock", "stocks", "Alphabet Google GOOGL stock", "Nasdaq"),
+    AMZN("Amazon", "stock", "stocks", "Amazon AMZN stock", "Nasdaq"),
+    META("Meta Platforms", "stock", "stocks", "Meta Platforms META stock", "Nasdaq"),
+    TSLA("Tesla", "stock", "stocks", "Tesla TSLA stock", "Nasdaq"),
+    AMD("AMD", "stock", "stocks", "AMD Advanced Micro Devices stock", "Nasdaq"),
+    QQQ("Nasdaq-100 ETF", "stock", "etf", "QQQ Invesco Nasdaq 100 ETF", "Nasdaq");
 
     public static final long MINUTE = 60_000L;
     public static final long HOUR = 60 * MINUTE;
@@ -33,8 +47,9 @@ public enum Market {
     }
 
     public boolean crypto() { return kind.equals("crypto"); }
-    int historyLimit() { return crypto() ? 12_000 : 1_800; }
-    static final int MINUTE_HISTORY = 4_800;
+    int historyLimit() { return crypto() ? 18_000 : 2_500; }
+    static final int MINUTE_HISTORY = 10_080;
+    static final int DAILY_HISTORY = 2_190;
 
     public static final class Bar {
         public final long at;
@@ -103,6 +118,7 @@ public enum Market {
     static final class Readings {
         List<Bar> bars;
         List<Bar> archive;
+        List<Bar> daily;
         JSONObject quote;
         JSONArray intraday;
         long obtainedAt;

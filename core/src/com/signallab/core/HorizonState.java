@@ -82,7 +82,7 @@ final class HorizonState {
         Forecast forecast = latest();
         ForecastComparison.Preference preference = training.preference(liveComparison);
         return new JSONObject().put("id", horizon.id).put("label", horizon.label).put("bars", horizon.bars)
-            .put("minute", horizon.minute)
+            .put("minute", horizon.minute).put("daily", horizon.daily)
             .put("forecast", forecast == null ? JSONObject.NULL : forecastView(forecast))
             .put("stats", model == null ? new LearningModel().stats() : model.stats())
             .put("newsInfluence", model == null ? 0 : model.newsScore.influence(horizon))

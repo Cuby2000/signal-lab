@@ -17,6 +17,8 @@ final class InstrumentState {
     List<Bar> bars = new ArrayList<>();
     List<Bar> minuteBars = Collections.emptyList();
     private List<Bar> minuteArchive = Collections.emptyList();
+    List<Bar> dailyBars = Collections.emptyList();
+    private List<Bar> dailyArchive = Collections.emptyList();
     long minuteCheckedAt;
     boolean minuteUnavailable;
     List<Headline> news = new ArrayList<>();
@@ -49,7 +51,7 @@ final class InstrumentState {
                 input.bars == null ? bars : input.bars);
             if (filledGap(previous, archive)) {
                 for (HorizonState state : horizons.values()) {
-                    if (!state.horizon.minute) state.training.archiveChanged();
+                    if (!state.horizon.minute && !state.horizon.daily) state.training.archiveChanged();
                 }
             }
         }
@@ -57,15 +59,16 @@ final class InstrumentState {
             bars = input.bars;
             ReplaySeries bootstrap = null;
             for (HorizonState state : horizons.values()) {
-                if (state.horizon.minute) continue;
+                if (state.horizon.minute || state.horizon.daily) continue;
                 if (state.needsBootstrap()) {
-                    if (bootstrap == null) bootstrap = new ReplaySeries(market.crypto(), bars, timeline);
-                    state.model = LearningModel.fit(state.horizon, bootstrap, bars.size() - 1);
+                    if (bootstrap == null) bootstrap = new ReplaySeries(market.crypto(), trainingBars(), timeline);
+                    state.model = LearningModel.fit(state.horizon, bootstrap, bootstrap.bars.size() - 1);
                 }
                 state.settle(bars, now);
             }
             issue(now);
         }
+        if (input.daily != null) applyDaily(input.daily, now);
     }
 
     void applyNews(List<Headline> headlines, long now) {
@@ -81,6 +84,8 @@ final class InstrumentState {
         updated.archive = archive;
         updated.minuteBars = minuteBars;
         updated.minuteArchive = minuteArchive;
+        updated.dailyBars = dailyBars;
+        updated.dailyArchive = dailyArchive;
         updated.minuteCheckedAt = minuteCheckedAt;
         updated.minuteUnavailable = minuteUnavailable;
         updated.horizons.putAll(horizons);
@@ -138,6 +143,22 @@ final class InstrumentState {
         return updated;
     }
 
+    private void applyDaily(List<Bar> candles, long now) {
+        List<Bar> previous = dailyTrainingBars();
+        dailyBars = TrainingArchive.merge(Market.DAILY_HISTORY, dailyBars, candles, Collections.emptyList());
+        if (!dailyArchive.isEmpty()) dailyArchive = TrainingArchive.merge(Market.DAILY_HISTORY,
+            dailyArchive, Collections.emptyList(), dailyBars);
+        boolean repaired = filledGap(previous, dailyTrainingBars());
+        ReplaySeries series = new ReplaySeries(Market.DAY, dailyBars, timeline);
+        for (HorizonState state : horizons.values()) {
+            if (!state.horizon.daily) continue;
+            if (repaired) state.training.archiveChanged();
+            if (state.needsBootstrap()) state.model = LearningModel.fit(state.horizon, series, dailyBars.size() - 1);
+            state.settle(dailyBars, now);
+        }
+        issueDaily(now, series);
+    }
+
     boolean sameNews(InstrumentState other) {
         if (!timeline.unchangedFrom(other.timeline) || news.size() != other.news.size()) return false;
         for (int i = 0; i < news.size(); i++) {
@@ -154,8 +175,12 @@ final class InstrumentState {
         return minuteArchive.isEmpty() ? minuteBars : minuteArchive;
     }
 
+    List<Bar> dailyTrainingBars() {
+        return dailyArchive.isEmpty() ? dailyBars : dailyArchive;
+    }
+
     List<Bar> trainingBars(Horizon horizon) {
-        return horizon.minute ? minuteTrainingBars() : trainingBars();
+        return horizon.minute ? minuteTrainingBars() : horizon.daily ? dailyTrainingBars() : trainingBars();
     }
 
     boolean importTraining(List<Bar> imported, boolean minute) {
@@ -166,7 +191,18 @@ final class InstrumentState {
         if (minute) minuteArchive = updated;
         else archive = updated;
         for (HorizonState horizon : horizons.values()) {
-            if (horizon.horizon.minute == minute) horizon.training.archiveChanged();
+            if (!horizon.horizon.daily && horizon.horizon.minute == minute) horizon.training.archiveChanged();
+        }
+        return true;
+    }
+
+    boolean importDaily(List<Bar> imported) {
+        List<Bar> previous = dailyTrainingBars();
+        List<Bar> updated = TrainingArchive.merge(Market.DAILY_HISTORY, previous, imported, dailyBars);
+        if (sameCandles(previous, updated)) return false;
+        dailyArchive = updated;
+        for (HorizonState state : horizons.values()) {
+            if (state.horizon.daily) state.training.archiveChanged();
         }
         return true;
     }
@@ -197,7 +233,7 @@ final class InstrumentState {
         if (bars.size() <= LearningModel.WARMUP || !historyFresh(now)) return;
         double[] priceInputs = LearningModel.inputs(bars, bars.size() - 1, 0);
         for (HorizonState state : horizons.values()) {
-            if (state.horizon.minute) continue;
+            if (state.horizon.minute || state.horizon.daily) continue;
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, now);
             double[] inputs = priceInputs.clone();
             inputs[LearningModel.NEWS] = signal.value;
@@ -208,10 +244,19 @@ final class InstrumentState {
 
     void issueMinutes(long now, ReplaySeries series) {
         if (!series.continuousAtEnd() || now - minuteBars.get(minuteBars.size() - 1).at >= 2 * Market.MINUTE) return;
+        issueCryptoClose(now, series, true);
+    }
+
+    void issueDaily(long now, ReplaySeries series) {
+        if (!series.continuousAtEnd() || dailyBars.get(dailyBars.size() - 1).at != now / Market.DAY * Market.DAY) return;
+        issueCryptoClose(now, series, false);
+    }
+
+    private void issueCryptoClose(long now, ReplaySeries series, boolean minute) {
         for (HorizonState state : horizons.values()) {
-            if (!state.horizon.minute) continue;
+            if (minute ? !state.horizon.minute : !state.horizon.daily) continue;
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, now);
-            state.issue(minuteBars, now, series.inputs(minuteBars.size() - 1, signal), signal.count);
+            state.issue(series.bars, now, series.inputs(series.bars.size() - 1, signal), signal.count);
         }
     }
 
@@ -235,16 +280,22 @@ final class InstrumentState {
         return Sessions.date(time).equals(Sessions.date(Sessions.completedClose(now)));
     }
 
-    JSONObject view(long now) throws JSONException {
+    JSONObject view(long now, boolean detail) throws JSONException {
         JSONArray series = new JSONArray();
-        for (int i = Math.max(0, bars.size() - 900); i < bars.size(); i++) {
-            Bar bar = bars.get(i);
+        List<Bar> chartBars = detail && !market.crypto() ? trainingBars() : bars;
+        for (int i = Math.max(0, chartBars.size() - (detail ? 1_100 : 40)); i < chartBars.size(); i++) {
+            Bar bar = chartBars.get(i);
             series.put(new JSONArray().put(bar.at).put(bar.close));
         }
         JSONArray minutes = new JSONArray();
-        for (int i = Math.max(0, minuteBars.size() - 240); i < minuteBars.size(); i++) {
+        for (int i = Math.max(0, minuteBars.size() - (detail ? 240 : 12)); i < minuteBars.size(); i++) {
             Bar bar = minuteBars.get(i);
             minutes.put(new JSONArray().put(bar.at).put(bar.close));
+        }
+        JSONArray daily = new JSONArray();
+        for (int i = Math.max(0, dailyBars.size() - (detail ? 1_100 : 12)); i < dailyBars.size(); i++) {
+            Bar bar = dailyBars.get(i);
+            daily.put(new JSONArray().put(bar.at).put(bar.close));
         }
         JSONArray headlines = new JSONArray();
         for (Headline article : news) {
@@ -268,18 +319,19 @@ final class InstrumentState {
             .put("fresh", quoteFresh(now)).put("historyFresh", historyFresh(now)).put("checkedAt", checkedAt)
             .put("bars", series).put("intraday", intraday).put("news", headlines).put("issues", new JSONArray(issues))
             .put("minuteChart", minutes).put("minuteCheckedAt", minuteCheckedAt).put("minuteUnavailable", minuteUnavailable)
+            .put("dailyChart", daily)
             .put("newsCheckedAt", newsCheckedAt).put("newsUnavailable", newsUnavailable)
             .put("newsImpact", timeline.reactions(market, bars, minuteBars))
-            .put("forecast", primaryView.get("forecast")).put("horizons", choices).put("history", history())
+            .put("forecast", primaryView.get("forecast")).put("horizons", choices).put("history", history(detail))
             .put("training", primary().training.view().put("candles", trainingBars().size())
-                .put("minuteCandles", minuteTrainingBars().size()))
+                .put("minuteCandles", minuteTrainingBars().size()).put("dailyCandles", dailyTrainingBars().size()))
             .put("stats", primaryView.get("stats"));
     }
 
-    private JSONArray history() throws JSONException {
+    private JSONArray history(boolean detail) throws JSONException {
         List<RecordedForecast> recent = new ArrayList<>();
         for (HorizonState state : horizons.values()) {
-            int visible = state == primary() ? 70 : 18;
+            int visible = detail ? (state == primary() ? 70 : 18) : 2;
             int floor = Math.max(0, state.forecasts.size() - visible);
             for (int i = state.forecasts.size() - 1; i >= floor; i--) {
                 recent.add(new RecordedForecast(state, state.forecasts.get(i)));
@@ -315,6 +367,7 @@ final class InstrumentState {
             .put("newsTimeline", timeline.json()).put("newsCheckedAt", newsCheckedAt).put("newsUnavailable", newsUnavailable)
             .put("quote", quote).put("intraday", intraday).put("archive", archivedOnly(bars, archive))
             .put("minuteBars", TrainingArchive.rows(minuteBars)).put("minuteArchive", archivedOnly(minuteBars, minuteArchive))
+            .put("dailyBars", TrainingArchive.rows(dailyBars)).put("dailyArchive", archivedOnly(dailyBars, dailyArchive))
             .put("minuteCheckedAt", minuteCheckedAt)
             .put("checkedAt", checkedAt).put("issues", new JSONArray(issues)).put("horizons", extra));
     }
@@ -338,6 +391,15 @@ final class InstrumentState {
         state.timeline.read(data.optJSONArray("newsTimeline"));
         state.newsCheckedAt = data.optLong("newsCheckedAt");
         state.newsUnavailable = data.optBoolean("newsUnavailable");
+        JSONArray savedDaily = data.optJSONArray("dailyBars");
+        if (market.crypto() && savedDaily != null) {
+            state.dailyBars = TrainingArchive.readRows(savedDaily);
+            JSONArray extraDaily = data.optJSONArray("dailyArchive");
+            if (extraDaily != null && extraDaily.length() > 0) {
+                state.dailyArchive = TrainingArchive.merge(Market.DAILY_HISTORY, TrainingArchive.readRows(extraDaily),
+                    Collections.emptyList(), state.dailyBars);
+            }
+        }
         JSONArray savedMinutes = data.optJSONArray("minuteBars");
         if (market.crypto() && savedMinutes != null) {
             state.minuteBars = TrainingArchive.readRows(savedMinutes);

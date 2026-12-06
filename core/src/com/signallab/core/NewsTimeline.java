@@ -66,7 +66,8 @@ final class NewsTimeline {
     }
 
     Signal knownAt(Horizon horizon, long time) {
-        double scale = horizon.minute ? Market.MINUTE * Math.max(10, horizon.bars * 2)
+        double scale = horizon.daily ? Market.DAY * Math.max(2, horizon.bars * 0.4) :
+            horizon.minute ? Market.MINUTE * Math.max(10, horizon.bars * 2)
             : Market.HOUR * (horizon.crypto ? Math.max(3, horizon.bars * 1.4) : 24 * Math.sqrt(horizon.bars));
         double weightedScore = 0;
         double totalWeight = 0;

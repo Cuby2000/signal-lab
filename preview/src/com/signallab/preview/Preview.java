@@ -1,6 +1,7 @@
 package com.signallab.preview;
 
 import com.signallab.core.ForecastEngine;
+import com.signallab.core.MarketFileStore;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -23,7 +24,7 @@ public final class Preview {
     private final AtomicBoolean liveOpened = new AtomicBoolean();
 
     private Preview(Path storage) {
-        engine = new ForecastEngine(new ForecastEngine.Store() {
+        engine = new ForecastEngine(new MarketFileStore(storage.resolveSibling("market-state"), new ForecastEngine.Store() {
             @Override public String read() throws IOException {
                 if (!Files.isRegularFile(storage)) return null;
                 return new String(Files.readAllBytes(storage), StandardCharsets.UTF_8);
@@ -39,7 +40,7 @@ public final class Preview {
                     Files.deleteIfExists(temp);
                 }
             }
-        });
+        }));
     }
 
     public static void main(String[] args) throws IOException {
@@ -69,28 +70,31 @@ public final class Preview {
         try {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
+            String query = exchange.getRequestURI().getQuery();
+            String focus = parameter(query, "focus");
+            if (focus == null) focus = "BTC";
             if (method.equals("POST") && (path.equals("/api/train") || path.equals("/api/training-data"))
                 && !"application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type"))) {
                 send(exchange, 415, "text/plain", "Training requests require JSON.".getBytes(StandardCharsets.UTF_8));
             } else if (path.equals("/api/state") && method.equals("GET")) {
-                boolean demo = !"mode=live".equals(exchange.getRequestURI().getQuery());
-                json(exchange, engine.snapshot(demo));
+                boolean demo = !"live".equals(parameter(query, "mode"));
+                json(exchange, engine.snapshot(demo, focus));
             } else if (path.equals("/api/refresh") && method.equals("POST")) {
                 liveOpened.set(true);
                 engine.refresh(true);
-                json(exchange, engine.snapshot(false));
+                json(exchange, engine.snapshot(false, focus));
             } else if (path.equals("/api/quotes") && method.equals("POST")) {
                 liveOpened.set(true);
                 engine.pollQuotes();
-                json(exchange, engine.snapshot(false));
+                json(exchange, engine.snapshot(false, focus));
             } else if (path.equals("/api/minutes") && method.equals("POST")) {
-                String symbol = exchange.getRequestURI().getQuery();
+                String symbol = query != null && query.indexOf('=') < 0 ? query : parameter(query, "market");
                 engine.refreshMinutes(symbol);
-                json(exchange, engine.snapshot(false));
+                json(exchange, engine.snapshot(false, focus));
             } else if (path.equals("/api/news") && method.equals("POST")) {
                 liveOpened.set(true);
                 engine.refreshNews(true);
-                json(exchange, engine.snapshot(false));
+                json(exchange, engine.snapshot(false, focus));
             } else if (path.equals("/api/train") && method.equals("POST")) {
                 engine.trainCached(true, "rebuild=1".equals(exchange.getRequestURI().getQuery()));
                 json(exchange, engine.trainingProgress());
@@ -114,11 +118,20 @@ public final class Preview {
         }
     }
 
+    private static String parameter(String query, String key) {
+        if (query == null) return null;
+        String prefix = key + "=";
+        for (String value : query.split("&")) {
+            if (value.startsWith(prefix)) return value.substring(prefix.length());
+        }
+        return null;
+    }
+
     private void importTraining(HttpExchange exchange) throws IOException, JSONException {
         try (InputStream stream = exchange.getRequestBody()) {
             byte[] file = stream.readNBytes(ForecastEngine.MAX_TRAINING_FILE_BYTES + 1);
             if (file.length > ForecastEngine.MAX_TRAINING_FILE_BYTES) {
-                send(exchange, 413, "text/plain", "The training file exceeds 8 MiB.".getBytes(StandardCharsets.UTF_8));
+                send(exchange, 413, "text/plain", "The training file exceeds 48 MiB.".getBytes(StandardCharsets.UTF_8));
                 return;
             }
             try {

@@ -11,8 +11,10 @@ import org.json.JSONArray;
 import org.json.JSONException;
 
 final class Demo {
-    private static final double[] PRICES = { 67432.80, 3518.64, 228.68, 142.86, 148.31, 596.11 };
-    private static final double[] CHANGES = { 2.38, 1.24, 0.64, -1.18, 3.21, -0.31 };
+    private static final double[] PRICES = { 67432.80, 3518.64, 228.68, 142.86, 148.31, 596.11,
+        1.84, 0.18, 0.76, 21.73, 28.36, 86.24, 527.78, 440.29, 183.57, 221.33, 529.18, 305.77, 159.05, 518.69 };
+    private static final double[] CHANGES = { 2.38, 1.24, 0.64, -1.18, 3.21, -0.31,
+        1.15, -1.42, 0.68, 2.05, -0.49, 0.27, 1.53, 0.48, -0.71, 0.51, -0.39, 1.14, 0.65, -0.25 };
     private static final double[] PROFILE = {
         0, .13, .12, .29, .27, .34, .25, .14, .20, .16, .27, .43, .48, .39, .48,
         .45, .64, .60, .79, .72, .95, .91, 1.04, .97, 1
@@ -26,8 +28,11 @@ final class Demo {
         double price = PRICES[index];
         double change = CHANGES[index];
         long last = market.crypto() ? now / Market.HOUR * Market.HOUR : Sessions.completedClose(now);
-        state.bars = bars(market, last, price, change, false);
-        if (market.crypto()) state.minuteBars = bars(market, now / Market.MINUTE * Market.MINUTE, price, change / 6, true);
+        state.bars = bars(market, last, price, change, market.crypto() ? Market.HOUR : 0);
+        if (market.crypto()) {
+            state.minuteBars = bars(market, now / Market.MINUTE * Market.MINUTE, price, change / 6, Market.MINUTE);
+            state.dailyBars = bars(market, now / Market.DAY * Market.DAY, price, change, Market.DAY);
+        }
         List<Headline> sampleNews = new ArrayList<>();
         for (int i = 34; i < state.bars.size() - 30; i += market.crypto() ? 18 : 4) {
             long captured = state.bars.get(i).at - 10 * 60_000L;
@@ -38,24 +43,26 @@ final class Demo {
         state.timeline.capture(sampleNews, now);
         state.applyNews(news(market, now), now);
         for (HorizonState horizon : state.horizons.values()) replay(horizon,
-            horizon.horizon.minute ? state.minuteBars : state.bars, state.timeline);
+            horizon.horizon.minute ? state.minuteBars : horizon.horizon.daily ? state.dailyBars : state.bars, state.timeline);
         state.quote = MarketFeeds.quote(price, change, market.crypto() ? now - 14_000 : last,
             market.crypto(), false, "", "Sample data");
         state.checkedAt = now;
         if (!market.crypto()) state.intraday = stockLine(last, price, change);
         state.issue(now);
         if (market.crypto()) state.issueMinutes(now, new ReplaySeries(true, true, state.minuteBars, state.timeline));
+        if (market.crypto()) state.issueDaily(now, new ReplaySeries(Market.DAY, state.dailyBars, state.timeline));
         return state;
     }
 
-    private static List<Bar> bars(Market market, long last, double price, double change, boolean minute) {
+    private static List<Bar> bars(Market market, long last, double price, double change, long step) {
         boolean crypto = market.crypto();
-        int count = minute ? 540 : crypto ? 810 : 198;
+        boolean minute = step == Market.MINUTE;
+        int count = minute ? 900 : step == Market.DAY ? 1_240 : crypto ? 810 : 1_620;
         List<Long> dates = new ArrayList<>();
         LocalDate date = Sessions.date(last);
         for (int i = 0; i < count; i++) {
             if (crypto) {
-                dates.add(last - i * (minute ? Market.MINUTE : Market.HOUR));
+                dates.add(last - i * step);
             } else {
                 while (!Sessions.isSession(date)) date = date.minusDays(1);
                 dates.add(Sessions.close(date));

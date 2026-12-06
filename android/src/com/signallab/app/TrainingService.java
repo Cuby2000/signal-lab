@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import java.util.concurrent.TimeUnit;
 
 public final class TrainingService extends Service {
@@ -18,6 +19,8 @@ public final class TrainingService extends Service {
     private static volatile boolean running;
     private final Handler mainThread = new Handler(Looper.getMainLooper());
     private final Runnable cycle = this::runCycle;
+    private final Runnable minutes = this::checkMinutes;
+    private PowerManager.WakeLock awake;
     private boolean started;
 
     static boolean running() {
@@ -29,11 +32,12 @@ public final class TrainingService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || STOP.equals(intent.getAction())) {
+        if (intent != null && STOP.equals(intent.getAction())) AndroidRuntime.setKeepTraining(this, false);
+        if (!AndroidRuntime.keepTraining(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (started) return START_NOT_STICKY;
+        if (started) return START_STICKY;
         try {
             startForeground(NOTIFICATION_ID, notification());
         } catch (RuntimeException failure) {
@@ -42,8 +46,12 @@ public final class TrainingService extends Service {
         }
         started = true;
         running = true;
+        awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalLab:Training");
+        awake.setReferenceCounted(false);
+        awake.acquire(TimeUnit.HOURS.toMillis(6));
         mainThread.post(cycle);
-        return START_NOT_STICKY;
+        mainThread.post(minutes);
+        return START_STICKY;
     }
 
     private Notification notification() {
@@ -67,6 +75,12 @@ public final class TrainingService extends Service {
         }));
     }
 
+    private void checkMinutes() {
+        if (!started) return;
+        AndroidRuntime.checkMinutes(this);
+        mainThread.postDelayed(minutes, 20_000);
+    }
+
     @Override public void onTimeout(int startId, int foregroundServiceType) {
         stopSelf();
     }
@@ -75,6 +89,8 @@ public final class TrainingService extends Service {
         started = false;
         running = false;
         mainThread.removeCallbacks(cycle);
+        mainThread.removeCallbacks(minutes);
+        if (awake != null && awake.isHeld()) awake.release();
         super.onDestroy();
     }
 }

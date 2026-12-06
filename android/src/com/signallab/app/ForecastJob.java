@@ -10,7 +10,7 @@ public final class ForecastJob extends JobService {
     private JobParameters running;
 
     @Override public boolean onStartJob(JobParameters parameters) {
-        if (AndroidRuntime.backgroundMinutes(this) == 0) return false;
+        if (AndroidRuntime.backgroundMinutes(this) == 0 && !AndroidRuntime.keepTraining(this)) return false;
         running = parameters;
         AndroidRuntime.runCycle(this).whenComplete((ignored, error) -> {
             mainThread.post(() -> {
@@ -24,6 +24,6 @@ public final class ForecastJob extends JobService {
 
     @Override public boolean onStopJob(JobParameters parameters) {
         if (running == parameters) running = null;
-        return AndroidRuntime.backgroundMinutes(this) != 0;
+        return AndroidRuntime.backgroundMinutes(this) != 0 || AndroidRuntime.keepTraining(this);
     }
 }

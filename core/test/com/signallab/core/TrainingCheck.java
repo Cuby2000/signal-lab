@@ -2,8 +2,14 @@ package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
 import com.signallab.core.Market.Headline;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import org.json.JSONObject;
 
@@ -17,6 +23,9 @@ public final class TrainingCheck {
         minutesUseTheirOwnCloses();
         chartCountUsesOnlyActualLessons();
         releasesRequireAnObservedTimestamp();
+        dailyAndMinuteModelsUseDifferentCandles();
+        interruptedMarketSaveKeepsEarlierCheckpoints();
+        backupsRoundTripAcrossFormats();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -40,6 +49,12 @@ public final class TrainingCheck {
         JSONObject guessB = new JSONObject(b.json()).getJSONObject("trial");
         assert guessA.getLong("target") == old.at;
         assert guessA.getDouble("up") == guessB.getDouble("up");
+        double reconstructed = 0;
+        for (int i = 0; i < guessA.getJSONArray("parts").length(); i++) {
+            reconstructed += guessA.getJSONArray("parts").getDouble(i) * guessA.getJSONArray("shares").getDouble(i);
+        }
+        assert Math.abs(reconstructed - guessA.getDouble("up")) < 1e-12;
+        assert guessA.getDouble("updated") != guessB.getDouble("updated");
         assert guessA.getJSONArray("graph").toString().equals(guessB.getJSONArray("graph").toString());
         assert guessA.getDouble("revealed") != guessB.getDouble("revealed");
         assert !left.json().getJSONObject("walkForward").getJSONObject("adaptive").toString()
@@ -159,6 +174,83 @@ public final class TrainingCheck {
         assert !NewsFeeds.permittedLink("https://www.bls.gov.example.org/news.release/empsit.nr0.htm");
         assert NewsFeeds.macroRelease("Bureau of Economic Analysis", "Gross domestic product and personal income");
         assert !NewsFeeds.macroRelease("Bureau of Economic Analysis", "GDP by county and metro area");
+    }
+
+    private static void dailyAndMinuteModelsUseDifferentCandles() throws Exception {
+        long start = 1_000 * Market.DAY;
+        List<Bar> daily = new ArrayList<>();
+        for (Bar bar : candles(820)) {
+            daily.add(new Bar(start + daily.size() * Market.DAY, bar.open, bar.high, bar.low, bar.close, bar.volume));
+        }
+        InstrumentState state = new InstrumentState(Market.DOGE);
+        Market.Readings readings = new Market.Readings();
+        readings.daily = daily;
+        long end = daily.get(daily.size() - 1).at;
+        state.apply(readings, end + Market.MINUTE);
+        Forecast prediction = state.horizons.get(Horizon.THIRTY_DAYS).latest();
+        assert prediction != null && prediction.target - prediction.reference == 30 * Market.DAY;
+        assert state.horizons.get(Horizon.FIVE_MINUTES).latest() == null;
+        assert state.trainingBars(Horizon.THIRTY_DAYS).size() == daily.size();
+        assert state.trainingBars(Horizon.THIRTY_MINUTES).isEmpty();
+        InstrumentState reopened = InstrumentState.read(Market.DOGE, state.json());
+        assert reopened.horizons.get(Horizon.THIRTY_DAYS).latest().target == prediction.target;
+    }
+
+    private static void interruptedMarketSaveKeepsEarlierCheckpoints() throws Exception {
+        Path directory = Files.createTempDirectory("signal-market-check");
+        try {
+            MarketFileStore store = new MarketFileStore(directory, memoryStore());
+            assert !store.hasMarkets();
+            store.writeMarkets(EnumSet.of(Market.BTC, Market.ETH), market -> "initial-" + market.name());
+            try {
+                store.writeMarkets(EnumSet.of(Market.BTC, Market.ETH), market -> {
+                    if (market == Market.ETH) throw new org.json.JSONException("Interrupted market save");
+                    return "uncommitted";
+                });
+                throw new AssertionError("Write should have been interrupted");
+            } catch (org.json.JSONException expected) {
+                // The manifest still points to the earlier market files.
+            }
+            MarketFileStore reopened = new MarketFileStore(directory, memoryStore());
+            assert reopened.hasMarkets();
+            assert reopened.readMarket(Market.BTC).equals("initial-BTC");
+            reopened.writeMarkets(EnumSet.of(Market.ETH), market -> "committed-ETH");
+            assert reopened.readMarket(Market.BTC).equals("initial-BTC");
+            assert reopened.readMarket(Market.ETH).equals("committed-ETH");
+        } finally {
+            try (java.nio.file.DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
+                for (Path file : files) Files.deleteIfExists(file);
+            }
+            Files.deleteIfExists(directory);
+        }
+    }
+
+    private static void backupsRoundTripAcrossFormats() throws Exception {
+        ForecastEngine original = new ForecastEngine(memoryStore());
+        JSONObject file = new JSONObject().put("format", "signal-lab-training").put("version", 1)
+            .put("markets", new JSONObject().put("BTC", TrainingArchive.rows(candles(90))));
+        original.importTrainingData(file.toString());
+        ByteArrayOutputStream saved = new ByteArrayOutputStream();
+        original.exportLearning(saved);
+        byte[] zip = saved.toByteArray();
+        ForecastEngine restored = new ForecastEngine(memoryStore());
+        restored.restoreLearning(new ByteArrayInputStream(zip));
+        assert new JSONObject(restored.exportTrainingData()).getJSONObject("markets").getJSONArray("BTC").length() == 90;
+        restored.restoreLearning(original.exportLearning());
+        try {
+            restored.restoreLearning(new ByteArrayInputStream(zip, 0, zip.length / 2));
+            throw new AssertionError("Truncated backups should fail");
+        } catch (IOException expected) {
+            assert new JSONObject(restored.exportTrainingData()).getJSONObject("markets").getJSONArray("BTC").length() == 90;
+        }
+    }
+
+    private static ForecastEngine.Store memoryStore() {
+        return new ForecastEngine.Store() {
+            private String value;
+            @Override public String read() { return value; }
+            @Override public void write(String saved) { value = saved; }
+        };
     }
 
     private static TrainingProgress monitor(Horizon horizon) {
