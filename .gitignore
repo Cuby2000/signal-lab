@@ -1,0 +1,8 @@
+.build/
+.data/
+dist/
+*.keystore
+*.jks
+*.p12
+*.pfx
+SignalLab-learning*.json

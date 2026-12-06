@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f7fb">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Signal Lab</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="Signal Lab overview">
+        <span class="brand-mark"><span class="icon" aria-hidden="true">query_stats</span></span>
+        <span>Signal Lab</span>
+      </a>
+      <nav class="navigation" aria-label="Main navigation">
+        <a href="#overview" data-route="overview"><span class="icon" aria-hidden="true">space_dashboard</span>Overview</a>
+        <a href="#watchlist" data-route="watchlist"><span class="icon" aria-hidden="true">visibility</span>Watchlist</a>
+        <a href="#model" data-route="model"><span class="icon" aria-hidden="true">psychology</span>Model</a>
+        <a href="#news" data-route="news"><span class="icon" aria-hidden="true">article</span>News</a>
+      </nav>
+      <div class="sidebar-bottom">
+        <a class="nav-settings" href="#settings" data-route="settings"><span class="icon" aria-hidden="true">settings</span>Settings</a>
+        <div class="side-status">
+          <span class="status-orb"><span class="icon" aria-hidden="true">bolt</span></span>
+          <div><strong id="side-title">On-device model</strong><small id="side-description">Markets &amp; forecasts</small></div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="content">
+      <div class="mobile-bar">
+        <a class="brand" href="#overview" aria-label="Signal Lab overview">
+          <span class="brand-mark"><span class="icon" aria-hidden="true">query_stats</span></span>
+          <span>Signal Lab</span>
+        </a>
+        <a class="icon-button mobile-settings" href="#settings" aria-label="Settings"><span class="icon" aria-hidden="true">settings</span></a>
+      </div>
+      <main class="main" id="main">
+        <header class="page-heading">
+          <div class="page-heading-copy">
+            <h1 id="page-title">Market overview</h1>
+            <p id="page-description">Independent forecasts for stocks and crypto.</p>
+          </div>
+          <div class="top-actions">
+            <div class="mode-control">
+              <button class="mode-button" id="mode-button" type="button" data-action="mode-menu" aria-expanded="false" aria-controls="mode-menu">
+                <span class="mode-dot"></span><span id="mode-label">Sample data</span><span class="icon" aria-hidden="true">expand_more</span>
+              </button>
+              <div class="mode-menu" id="mode-menu" hidden>
+                <button type="button" data-action="mode" data-mode="live"><span class="mode-dot live"></span><span><strong>Live feeds</strong><small>Market prices and headlines</small></span><span class="icon mode-check">check</span></button>
+                <button type="button" data-action="mode" data-mode="demo"><span class="mode-dot"></span><span><strong>Sample data</strong><small>Explore with simulated markets</small></span><span class="icon mode-check">check</span></button>
+              </div>
+            </div>
+            <button class="icon-button refresh-button" id="refresh-button" type="button" aria-label="Refresh data" title="Refresh data" data-action="refresh"><span class="icon" aria-hidden="true">refresh</span></button>
+          </div>
+        </header>
+        <div class="notice" id="notice" role="status" hidden></div>
+        <div id="screen" class="screen" aria-live="off">
+          <div class="loading"><div class="loading-ring"></div><p>Loading your workspace…</p></div>
+        </div>
+      </main>
+    </div>
+  </div>
+  <div id="toast" role="status" class="toast" hidden></div>
+</body>
+</html>
