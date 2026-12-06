@@ -279,7 +279,15 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface public String train() {
             AndroidRuntime.engine(MainActivity.this).trainCached(true);
-            return snapshot(false);
+            return trainingProgress();
+        }
+
+        @JavascriptInterface public String trainingProgress() {
+            try {
+                return AndroidRuntime.engine(MainActivity.this).trainingProgress();
+            } catch (JSONException error) {
+                throw new IllegalStateException("Could not read training progress", error);
+            }
         }
 
         @JavascriptInterface public void learningBackup(boolean export) {

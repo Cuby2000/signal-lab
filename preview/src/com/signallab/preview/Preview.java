@@ -85,7 +85,9 @@ public final class Preview {
                 json(exchange, engine.snapshot(false));
             } else if (path.equals("/api/train") && method.equals("POST")) {
                 engine.trainCached(true);
-                json(exchange, engine.snapshot(false));
+                json(exchange, engine.trainingProgress());
+            } else if (path.equals("/api/training-progress") && method.equals("GET")) {
+                json(exchange, engine.trainingProgress());
             } else if (path.equals("/api/training-data") && method.equals("GET")) {
                 exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=SignalLab-training.json");
                 json(exchange, engine.exportTrainingData());

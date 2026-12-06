@@ -32,8 +32,6 @@ public enum Market {
     }
 
     public boolean crypto() { return kind.equals("crypto"); }
-    int horizonBars() { return crypto() ? 4 : 1; }
-    long target(long time) { return crypto() ? time + 4 * HOUR : Sessions.nextClose(time); }
 
     public static final class Bar {
         public final long at;

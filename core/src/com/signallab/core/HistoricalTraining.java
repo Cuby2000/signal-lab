@@ -3,6 +3,7 @@ package com.signallab.core;
 import com.signallab.core.Market.Bar;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.DoubleConsumer;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -15,19 +16,17 @@ final class HistoricalTraining {
     long lastAt;
     int lastCount;
 
-    int replay(InstrumentState instrument, long now) {
-        List<Bar> history = instrument.trainingBars();
-        Market market = instrument.market;
-        int horizon = market.horizonBars();
+    int replay(HorizonState state, List<Bar> history, long now, DoubleConsumer observe) {
+        Horizon horizon = state.horizon;
         int limit = history.size() - 1 - HOLDOUT_BARS;
-        if (limit < LearningModel.WARMUP + horizon) return 0;
+        if (limit < LearningModel.WARMUP + horizon.bars) return 0;
         List<Integer> anchors = new ArrayList<>();
-        for (int i = LearningModel.WARMUP; i + horizon <= limit; i++) {
-            if (eligible(market, history, i, history.get(i), history.get(i + horizon))) anchors.add(i);
+        for (int i = LearningModel.WARMUP; i + horizon.bars <= limit; i++) {
+            if (eligible(horizon, history, i, history.get(i), history.get(i + horizon.bars))) anchors.add(i);
         }
         if (anchors.isEmpty()) return 0;
-        if (instrument.model == null || (instrument.model.baselineSamples == 0 && instrument.model.resolved.total == 0)) {
-            instrument.model = LearningModel.fit(market, history, limit);
+        if (state.model == null || (state.model.baselineSamples == 0 && state.model.resolved.total == 0)) {
+            state.model = LearningModel.fit(horizon, history, limit);
         }
         int start = 0;
         while (start < anchors.size() && history.get(anchors.get(start)).at <= cursor) start++;
@@ -36,9 +35,9 @@ final class HistoricalTraining {
         for (int position = start; position < end; position++) {
             int i = anchors.get(position);
             Bar anchor = history.get(i);
-            Bar outcome = history.get(i + horizon);
+            Bar outcome = history.get(i + horizon.bars);
             cursor = anchor.at;
-            instrument.model.replay(LearningModel.inputs(history, i, 0), outcome.close > anchor.close);
+            observe.accept(state.model.replay(LearningModel.inputs(history, i, 0), outcome.close > anchor.close, horizon));
         }
         if (end == anchors.size()) {
             passes++;
@@ -51,14 +50,14 @@ final class HistoricalTraining {
         return count;
     }
 
-    private static boolean eligible(Market market, List<Bar> history, int index, Bar anchor, Bar outcome) {
-        if (market.target(anchor.at) != outcome.at || anchor.close == outcome.close) return false;
-        if (market.crypto()) {
-            return anchor.at / Market.HOUR % market.horizonBars() == 0
+    private static boolean eligible(Horizon horizon, List<Bar> history, int index, Bar anchor, Bar outcome) {
+        if (horizon.target(anchor.at) != outcome.at || anchor.close == outcome.close) return false;
+        if (horizon.crypto) {
+            return anchor.at / Market.HOUR % horizon.bars == 0
                 && anchor.at - history.get(index - 28).at == 28 * Market.HOUR;
         }
         for (int i = index - 27; i <= index; i++) {
-            if (market.target(history.get(i - 1).at) != history.get(i).at) return false;
+            if (Sessions.nextClose(history.get(i - 1).at) != history.get(i).at) return false;
         }
         return true;
     }

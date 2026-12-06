@@ -27,8 +27,7 @@ final class Demo {
         double change = CHANGES[index];
         long last = market.crypto() ? now / Market.HOUR * Market.HOUR : Sessions.completedClose(now);
         state.bars = bars(market, last, price, change);
-        state.model = LearningModel.fit(market, state.bars, state.bars.size() - 1 - 13 * market.horizonBars());
-        replay(state);
+        for (HorizonState horizon : state.horizons.values()) replay(horizon, state.bars);
         state.news = news(market, now);
         state.quote = MarketFeeds.quote(price, change, market.crypto() ? now - 14_000 : last,
             market.crypto(), false, "", "Sample data");
@@ -84,15 +83,15 @@ final class Demo {
         return result;
     }
 
-    private static void replay(InstrumentState state) {
-        int horizon = state.market.horizonBars();
-        List<Bar> bars = state.bars;
+    private static void replay(HorizonState state, List<Bar> bars) {
+        int horizon = state.horizon.bars;
         int start = bars.size() - 1 - 13 * horizon;
+        state.model = LearningModel.fit(state.horizon, bars, start);
         for (int i = start; i + horizon < bars.size(); i += horizon) {
             Bar base = bars.get(i);
             Bar end = bars.get(i + horizon);
             Forecast forecast = new Forecast(base, base.at + 120_000, end.at,
-                LearningModel.inputs(bars, i, 0), 0, state.model);
+                LearningModel.inputs(bars, i, 0), 0, state.model, state.horizon);
             forecast.settle(end.close, state.model);
             state.forecasts.add(forecast);
         }

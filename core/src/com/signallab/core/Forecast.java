@@ -7,29 +7,30 @@ import org.json.JSONObject;
 
 final class Forecast {
     final long reference, issued, target;
-    final double price, probability;
+    final double price, probability, estimate;
     final double[] features, drivers;
     final int headlines;
     private final Evidence evidence;
     String status = "pending";
     double actual;
 
-    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model) {
-        this(bar, issued, target, features, headlines, model.contributions(features), new Evidence(model, features));
+    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon) {
+        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon));
     }
 
-    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, double[] drivers, Evidence evidence) {
-        this(bar.at, issued, target, bar.close, 0.5 + (evidence.raw - 0.5) * evidence.weight,
-            features, drivers, headlines, evidence);
+    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence) {
+        this(bar.at, issued, target, bar.close, evidence.calibrated(),
+            model.estimateClose(bar.close, evidence.calibrated()), features, model.contributions(features), headlines, evidence);
     }
 
-    private Forecast(long reference, long issued, long target, double price, double probability,
+    private Forecast(long reference, long issued, long target, double price, double probability, double estimate,
                      double[] features, double[] drivers, int headlines, Evidence evidence) {
         this.reference = reference;
         this.issued = issued;
         this.target = target;
         this.price = price;
         this.probability = probability;
+        this.estimate = estimate;
         this.features = features;
         this.drivers = drivers;
         this.headlines = headlines;
@@ -38,6 +39,7 @@ final class Forecast {
 
     void settle(double close, LearningModel model) {
         actual = close;
+        model.observeClose(this, close);
         if (price == close) {
             status = "flat";
             return;
@@ -53,14 +55,19 @@ final class Forecast {
             factors.put(new JSONObject().put("label", LearningModel.SIGNALS[i])
                 .put("value", drivers[i]).put("signal", features[i + 1]));
         }
+        return fields().put("factors", factors);
+    }
+
+    private JSONObject fields() throws JSONException {
         return new JSONObject().put("reference", reference).put("issued", issued).put("target", target)
             .put("price", price).put("probability", probability).put("status", status)
-            .put("actual", actual).put("headlines", headlines).put("factors", factors)
+            .put("estimate", Double.isFinite(estimate) ? estimate : JSONObject.NULL)
+            .put("actual", actual).put("headlines", headlines)
             .put("evidence", evidence == null ? JSONObject.NULL : evidence.json());
     }
 
     JSONObject json() throws JSONException {
-        return view().put("features", LearningModel.vector(features))
+        return fields().put("features", LearningModel.vector(features))
             .put("drivers", LearningModel.vector(drivers));
     }
 
@@ -72,7 +79,8 @@ final class Forecast {
         }
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
-            features, drivers, data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")));
+            data.optDouble("estimate", Double.NaN), features, drivers,
+            data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")));
         result.status = data.getString("status");
         result.actual = data.optDouble("actual", 0);
         return result;
@@ -82,8 +90,12 @@ final class Forecast {
         final double raw, weight;
         final int historical, live;
 
-        Evidence(LearningModel model, double[] features) {
-            this(model.raw(features), model.confidenceWeight(), model.validation.total, model.resolved.total);
+        Evidence(LearningModel model, double[] features, Horizon horizon) {
+            this(model.raw(features), model.confidenceWeight(horizon), model.validation.total, model.resolved.total);
+        }
+
+        double calibrated() {
+            return 0.5 + (raw - 0.5) * weight;
         }
 
         Evidence(double raw, double weight, int historical, int live) {

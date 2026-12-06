@@ -30,6 +30,8 @@ public final class ForecastEngine {
     private final EnumMap<Market, InstrumentState> sample = new EnumMap<>(Market.class);
     private CompletableFuture<Void> active;
     private CompletableFuture<Void> training;
+    // Progress reads use this separate lock so charts can update during an atomic replay.
+    private volatile TrainingProgress progress = new TrainingProgress(0, 0);
     private long lastAttempt;
     private long lastQuotePoll;
     private long demoAt;
@@ -65,6 +67,7 @@ public final class ForecastEngine {
         notice = "";
         trainingNote = "";
         lastQuotePoll = 0;
+        progress = new TrainingProgress(0, 0);
     }
 
     public synchronized String exportTrainingData() throws IOException, JSONException {
@@ -96,11 +99,19 @@ public final class ForecastEngine {
         lastTrainingAttempt = now;
         long revision = stateRevision;
         trainingNote = "";
-        training = CompletableFuture.runAsync(() -> replay(revision), trainer);
+        int horizons = 0;
+        for (InstrumentState instrument : live.values()) horizons += instrument.horizons.size();
+        TrainingProgress batch = new TrainingProgress(now, horizons);
+        progress = batch;
+        training = CompletableFuture.runAsync(() -> replay(revision, batch), trainer);
         return training;
     }
 
-    private synchronized void replay(long revision) {
+    public String trainingProgress() throws JSONException {
+        return progress.json();
+    }
+
+    private synchronized void replay(long revision, TrainingProgress batch) {
         if (revision != stateRevision) return;
         try {
             int examples = 0;
@@ -108,18 +119,26 @@ public final class ForecastEngine {
             EnumMap<Market, InstrumentState> next = new EnumMap<>(Market.class);
             for (Market market : Market.values()) {
                 InstrumentState copy = InstrumentState.read(market, live.get(market).json());
-                examples += copy.training.replay(copy, now);
+                for (HorizonState state : copy.horizons.values()) {
+                    batch.focus(market, state.horizon);
+                    examples += state.training.replay(state, copy.trainingBars(), now, batch::example);
+                    batch.completedHorizon();
+                }
                 next.put(market, copy);
             }
             if (examples > 0) {
+                batch.phase("saving");
                 store.write(encodeState(next));
                 live.putAll(next);
                 trainingNote = "Last batch replayed " + examples + " older examples.";
+                batch.phase("complete");
             } else {
                 trainingNote = "More consecutive historical candles are needed for replay.";
+                batch.phase("empty");
             }
-        } catch (IOException | JSONException error) {
+        } catch (Exception error) {
             trainingNote = "The batch could not be saved. Previous learning is available.";
+            batch.phase("failed");
         }
     }
 
@@ -232,7 +251,7 @@ public final class ForecastEngine {
 
     public synchronized String snapshot(boolean demo) throws JSONException {
         long now = System.currentTimeMillis();
-        if (demo && (sample.isEmpty() || now - demoAt > Market.HOUR)) {
+        if (demo && (sample.isEmpty() || now / Market.HOUR != demoAt / Market.HOUR)) {
             for (Market market : Market.values()) sample.put(market, Demo.build(market, now));
             demoAt = now;
         }
