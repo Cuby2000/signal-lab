@@ -211,6 +211,7 @@ final class MarketFeeds {
         double volume = ticker.optDouble("volume", Double.NaN);
         if (Double.isFinite(volume) && volume >= 0) primary.put("volume24h", volume);
         JSONObject secondary = secondaryQuote(market, now);
+        now = System.currentTimeMillis();
         if (secondary != null && Double.isFinite(mid)) {
             long captured = secondary.optLong("captured");
             double other = secondary.optDouble("mid", Double.NaN);
