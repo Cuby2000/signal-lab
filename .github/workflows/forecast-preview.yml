@@ -1,0 +1,37 @@
+name: Signal Lab 1.8 APK
+on:
+  push:
+    branches: [forecast-reliability-upgrade]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Set separate preview package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/AndroidManifest.xml")
+          s = p.read_text().replace('package="com.signallab.app"', 'package="com.signallab.preview18"').replace('android:label="Signal Lab"', 'android:label="Signal Lab 1.8 Preview"').replace('android:name=".MainActivity"', 'android:name="com.signallab.app.MainActivity"').replace('android:name=".ForecastJob"', 'android:name="com.signallab.app.ForecastJob"').replace('android:name=".TrainingService"', 'android:name="com.signallab.app.TrainingService"')
+          p.write_text(s)
+          PY
+      - name: Build and verify APK
+        run: |
+          bash scripts/build-android.sh
+          mv dist/SignalLab.apk dist/SignalLab-1.8-Preview.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose dist/SignalLab-1.8-Preview.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SignalLab-1.8-Preview
+          path: dist/SignalLab-1.8-Preview.apk
+          if-no-files-found: error
