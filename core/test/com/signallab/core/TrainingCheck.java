@@ -73,7 +73,8 @@ public final class TrainingCheck {
         assert training.view().getInt("shadowChecks") == 0;
         List<Bar> extended = candles(540);
         training = complete(extended, horizon, training, extended.get(539).at);
-        assert training.view().getInt("shadowChecks") == 10;
+        // The first new target overlaps the incumbent cutoff and is excluded.
+        assert training.view().getInt("shadowChecks") == 9;
         assert training.view().getBoolean("candidatePending");
     }
 
