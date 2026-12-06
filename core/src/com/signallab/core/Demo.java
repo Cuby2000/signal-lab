@@ -111,7 +111,7 @@ final class Demo {
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, base.at);
             Forecast forecast = new Forecast(base, base.at + (state.horizon.minute ? 5_000 : 120_000), end.at,
                 LearningModel.inputs(bars, i, signal.value, state.horizon.minute), signal.count, state.model, state.horizon);
-            forecast.settle(end.close, state.model);
+            forecast.settle(end.close, state.model, state.horizon);
             state.forecasts.add(forecast);
         }
     }

@@ -32,8 +32,9 @@ final class HorizonState {
     }
 
     void issue(List<Bar> bars, long now, double[] inputs, int headlines) {
-        if (model == null || model.baselineSamples < 12) return;
+        if (model == null || model.baselineSamples < 12 || bars.isEmpty()) return;
         Bar reference = bars.get(bars.size() - 1);
+        if (reference.at > now) return; // Never forecast from an unfinished/future candle.
         Forecast previous = latest();
         if (previous != null && previous.reference >= reference.at) return;
         long target = horizon.target(reference.at);
@@ -49,7 +50,7 @@ final class HorizonState {
             if (!forecast.status.equals("pending") || forecast.target > now) continue;
             Bar actual = at(bars, forecast.target);
             if (actual != null) {
-                forecast.settle(actual.close, model);
+                forecast.settle(actual.close, model, horizon);
                 forecast.compare(liveComparison);
             } else if (now - forecast.target > (horizon.minute ? 3 * Market.HOUR : horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
                 forecast.status = "unavailable";
