@@ -93,7 +93,7 @@ final class HistoricalTraining {
                 boolean up = close.close > anchor.close;
                 // A rebuilt candidate and the frozen incumbent are compared only on
                 // outcomes beyond the incumbent's last observed candle.
-                if (evaluate && published != null && walk != published && anchor.at >= published.checkedAt) {
+                if (evaluate && published != null && walk != published && anchor.at >= Math.max(published.checkedAt, published.cursor)) {
                     double actual = up ? 1 : 0;
                     double challenger = guess.probability - actual;
                     double champion = published.adaptive.guess(features).probability - actual;
