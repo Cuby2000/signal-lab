@@ -30,6 +30,8 @@ final class MarketFeeds {
     private static final DateTimeFormatter HISTORY_DATE = DateTimeFormatter.ofPattern("MM/dd/uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_DATE = DateTimeFormatter.ofPattern("MMM d, uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.US);
+    private final ConcurrentHashMap<Market, JSONObject> secondaryQuotes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Market, Long> secondaryAttempts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Market, Long> archiveChecks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Market, Long> minuteBackfills = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Market, Long> dailyBackfills = new ConcurrentHashMap<>();
@@ -141,7 +143,7 @@ final class MarketFeeds {
         long later = 0;
         long gapEnd = 0;
         for (long time : result.descendingKeySet()) {
-            if (later != 0 && later - time > 48 * Market.HOUR) {
+            if (later != 0 && later - time > Market.HOUR) {
                 gapEnd = later - Market.HOUR;
                 break;
             }
@@ -182,15 +184,16 @@ final class MarketFeeds {
             JSONArray row = rows.getJSONArray(i);
             Bar bar = new Bar(row.getLong(0) * 1000 + interval, row.getDouble(3), row.getDouble(2),
                 row.getDouble(1), row.getDouble(4), row.getDouble(5));
-            if (bar.at <= now && bar.valid()) result.put(bar.at, bar);
+            if (bar.at <= now && bar.at % interval == 0 && bar.valid() &&
+                bar.open >= bar.low && bar.open <= bar.high && bar.close >= bar.low && bar.close <= bar.high) result.put(bar.at, bar);
         }
     }
 
-    private static JSONObject cryptoQuote(Market market, List<Bar> bars) throws Exception {
+    private JSONObject cryptoQuote(Market market, List<Bar> bars) throws Exception {
         JSONObject ticker = new JSONObject(request(COINBASE + market.providerId + "/ticker"));
         double price = cleanNumber(ticker.getString("price"));
         long time = Instant.parse(ticker.getString("time")).toEpochMilli();
-        if (price <= 0) throw new IOException("Unusable ticker");
+        if (!Double.isFinite(price) || price <= 0 || time > System.currentTimeMillis() + 60_000) throw new IOException("Unusable ticker");
         double base = 0;
         for (int i = bars.size() - 1; i >= 0; i--) {
             Bar bar = bars.get(i);
@@ -199,8 +202,60 @@ final class MarketFeeds {
                 break;
             }
         }
-        return quote(price, base > 0 ? (price / base - 1) * 100 : null, time, true,
+        JSONObject primary = quote(price, base > 0 ? (price / base - 1) * 100 : null, time, true,
             true, "", market.source);
+        long now = System.currentTimeMillis();
+        double bid = ticker.optDouble("bid", Double.NaN), ask = ticker.optDouble("ask", Double.NaN);
+        double mid = validBook(bid, ask) ? bid + (ask - bid) / 2 : Double.NaN;
+        if (Double.isFinite(mid)) primary.put("spreadBps", 10_000 * (ask - bid) / mid);
+        double volume = ticker.optDouble("volume", Double.NaN);
+        if (Double.isFinite(volume) && volume >= 0) primary.put("volume24h", volume);
+        JSONObject secondary = secondaryQuote(market, now);
+        if (secondary != null && Double.isFinite(mid)) {
+            long captured = secondary.optLong("captured");
+            double other = secondary.optDouble("mid", Double.NaN);
+            if (now - captured <= 120_000 && captured <= now && other > 0) {
+                primary.put("secondarySource", "Kraken").put("secondaryCaptured", captured)
+                    .put("secondaryMid", other).put("crossVenueBps", 10_000 * Math.abs(mid - other) / mid);
+                if (secondary.has("imbalance")) primary.put("bookImbalance", secondary.getDouble("imbalance"));
+            }
+        }
+        return primary;
+    }
+
+    static boolean validBook(double bid, double ask) {
+        return Double.isFinite(bid) && Double.isFinite(ask) && bid > 0 && ask >= bid;
+    }
+
+    private JSONObject secondaryQuote(Market market, long now) {
+        Long last = secondaryAttempts.putIfAbsent(market, now);
+        boolean fetch = last == null || now - last >= 120_000 && secondaryAttempts.replace(market, last, now);
+        if (fetch) {
+            try {
+                String pair = (market == Market.BTC ? "XBT" : market.name()) + "USD";
+                JSONObject response = new JSONObject(request("https://api.kraken.com/0/public/Ticker?pair=" + pair));
+                JSONObject parsed = parseSecondary(response, System.currentTimeMillis());
+                secondaryQuotes.put(market, parsed);
+            } catch (Exception ignored) {
+                // An unavailable secondary source must never replace or invalidate the primary feed.
+            }
+        }
+        return secondaryQuotes.get(market);
+    }
+
+    static JSONObject parseSecondary(JSONObject response, long captured) throws JSONException {
+        if (response.getJSONArray("error").length() != 0) throw new JSONException("Kraken returned an error");
+        JSONObject result = response.getJSONObject("result");
+        if (result.length() != 1) throw new JSONException("Unexpected Kraken pair count");
+        JSONObject ticker = result.getJSONObject(result.keys().next());
+        JSONArray bids = ticker.getJSONArray("b"), asks = ticker.getJSONArray("a");
+        double bid = bids.getDouble(0), ask = asks.getDouble(0);
+        if (!validBook(bid, ask)) throw new JSONException("Invalid secondary book");
+        JSONObject parsed = new JSONObject().put("captured", captured).put("mid", bid + (ask - bid) / 2);
+        double buy = bids.optDouble(2, Double.NaN), sell = asks.optDouble(2, Double.NaN);
+        if (Double.isFinite(buy) && Double.isFinite(sell) && buy >= 0 && sell >= 0 &&
+                Double.isFinite(buy + sell) && buy + sell > 0) parsed.put("imbalance", (buy - sell) / (buy + sell));
+        return parsed;
     }
 
     private static List<Bar> stockBars(Market market, List<Bar> cached, int savedCount, long now) throws Exception {
