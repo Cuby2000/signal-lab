@@ -14,6 +14,9 @@ final class LearningModel {
     };
     static final int NEWS = 6;
     static final int EVENT = 7;
+    static final int VOLATILITY = 8;
+    static final int RELATIVE_VOLUME = 9;
+    static final int FEATURE_COUNT = 10;
     final double[] weights = new double[SIGNALS.length + 1];
     final double[] squaredGradient = new double[weights.length];
     final Score validation = new Score();
@@ -89,7 +92,7 @@ final class LearningModel {
 
     static double[] inputs(List<Bar> bars, int i, double headlineSignal, boolean minute) {
         Bar current = bars.get(i);
-        double variance = 0;
+        double variance = 0, recentVariance = 0;
         double gains = 0;
         double losses = 0;
         double min = current.low;
@@ -105,6 +108,7 @@ final class LearningModel {
             if (j > i - 20) {
                 double ret = Math.log(now.close / prev.close);
                 variance += ret * ret;
+                if (j > i - 5) recentVariance += ret * ret;
                 min = Math.min(min, now.low);
                 max = Math.max(max, now.high);
                 if (j < i) volume += now.volume;
@@ -122,7 +126,9 @@ final class LearningModel {
         pressure *= Math.sqrt(Math.min(5.0, current.volume / Math.max(1e-8, volume / 19)));
         double range = 2 * (current.close - min) / Math.max(1e-8, max - min) - 1;
         return new double[] { 1, Math.tanh(momentum), Math.tanh(trend), strength,
-            Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal, 0 };
+            Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal, 0,
+            Math.tanh(Math.log(Math.max(1e-10, Math.sqrt(recentVariance / 5)) / vol)),
+            volume > 0 ? Math.tanh(Math.log(Math.max(1e-8, current.volume / (volume / 19)))) : 0 };
     }
 
     private double priceLogit(double[] features) {
