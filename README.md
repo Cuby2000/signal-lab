@@ -34,6 +34,13 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - **Model → Download data** exports candles as JSON, and **Import data** merges candles by market and close time. Market refreshes can backfill up to 10,080 minute candles, 18,000 hourly candles, and 2,190 daily candles per crypto market, plus 2,500 daily stock closes. Coverage builds over successive checks and depends on the provider. Deep downloads use unmetered connections by default.
 - The training JSON format is `{"format":"signal-lab-training","version":1,"markets":{"BTC":[[closeTimeMs,open,high,low,close,volume]]}}`. The optional `minuteMarkets` and `dailyMarkets` fields use the same row format with minute or UTC daily close timestamps for the supported cryptocurrencies.
 
+## Forecast reliability upgrade
+
+- The adaptive ensemble now uses nine trend/relative-volatility regimes and gradually blends regime-specific historical errors into global weights. Recent volatility and relative volume enter the adaptive learners; older model weights are padded on restore.
+- Rebuilt models remain separate from the incumbent until at least 36 paired, nonoverlapping forward checks beyond the incumbent's training cutoff show a Brier improvement of at least 0.002. These are sequential predict-before-learn checks, not a permanently held-out dataset. Normal incremental learning is unchanged.
+- Coinbase bid/ask spread and 24-hour volume are captured. Kraken supplies an independently captured best bid/ask midpoint and best-level volume imbalance, with a two-minute cache. Missing or stale secondary data does not replace Coinbase candles or create synthetic history. The chart shows spread, divergence, and imbalance as diagnostics, not trained predictors.
+- Completed Coinbase candles must align with their interval and have valid OHLC bounds. Hourly backfill now attempts even a single missing interval.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.
