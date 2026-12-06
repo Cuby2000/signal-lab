@@ -80,6 +80,7 @@ final class Forecast {
             .put("price", price).put("probability", probability).put("status", status)
             .put("estimate", Double.isFinite(estimate) ? estimate : JSONObject.NULL)
             .put("actual", actual).put("headlines", headlines)
+            .put("regime", AdaptiveModel.regimeLabel(features))
             .put("evidence", evidence == null ? JSONObject.NULL : evidence.json());
     }
 
@@ -91,14 +92,15 @@ final class Forecast {
     static Forecast read(JSONObject data) throws JSONException {
         double[] features = LearningModel.vector(data.getJSONArray("features"));
         double[] drivers = LearningModel.vector(data.getJSONArray("drivers"));
-        if (features.length != drivers.length + 1 ||
-            (features.length != LearningModel.EVENT && features.length != LearningModel.EVENT + 1)) {
+        if ((drivers.length != LearningModel.SIGNALS.length && drivers.length != LearningModel.SIGNALS.length - 1) ||
+            (features.length != LearningModel.EVENT && features.length != LearningModel.EVENT + 1 && features.length != LearningModel.FEATURE_COUNT)) {
             throw new JSONException("Unsupported forecast dimensions");
         }
         if (features.length == LearningModel.EVENT) {
             features = Arrays.copyOf(features, LearningModel.EVENT + 1);
             drivers = Arrays.copyOf(drivers, LearningModel.SIGNALS.length);
         }
+        features = Arrays.copyOf(features, LearningModel.FEATURE_COUNT);
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
             data.optDouble("estimate", Double.NaN), features, drivers,
