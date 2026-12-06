@@ -27,8 +27,16 @@ final class Demo {
         double change = CHANGES[index];
         long last = market.crypto() ? now / Market.HOUR * Market.HOUR : Sessions.completedClose(now);
         state.bars = bars(market, last, price, change);
-        for (HorizonState horizon : state.horizons.values()) replay(horizon, state.bars);
-        state.news = news(market, now);
+        List<Headline> sampleNews = new ArrayList<>();
+        for (int i = 34; i < state.bars.size() - 30; i += market.crypto() ? 18 : 4) {
+            long captured = state.bars.get(i).at - 10 * 60_000L;
+            double tone = i % 3 == 0 ? -.65 : .65;
+            sampleNews.add(new Headline(market.name + (tone > 0 ? " volume picks up in sample " : " sees pressure in sample ")
+                + i, "Sample wire", "", captured - 20 * 60_000L, captured, tone));
+        }
+        state.timeline.capture(sampleNews, now);
+        state.applyNews(news(market, now), now);
+        for (HorizonState horizon : state.horizons.values()) replay(horizon, state.bars, state.timeline);
         state.quote = MarketFeeds.quote(price, change, market.crypto() ? now - 14_000 : last,
             market.crypto(), false, "", "Sample data");
         state.checkedAt = now;
@@ -83,15 +91,16 @@ final class Demo {
         return result;
     }
 
-    private static void replay(HorizonState state, List<Bar> bars) {
+    private static void replay(HorizonState state, List<Bar> bars, NewsTimeline timeline) {
         int horizon = state.horizon.bars;
         int start = bars.size() - 1 - 13 * horizon;
-        state.model = LearningModel.fit(state.horizon, bars, start);
+        state.model = LearningModel.fit(state.horizon, bars, start, timeline);
         for (int i = start; i + horizon < bars.size(); i += horizon) {
             Bar base = bars.get(i);
             Bar end = bars.get(i + horizon);
+            NewsTimeline.Signal signal = timeline.knownAt(state.horizon, base.at);
             Forecast forecast = new Forecast(base, base.at + 120_000, end.at,
-                LearningModel.inputs(bars, i, 0), 0, state.model, state.horizon);
+                LearningModel.inputs(bars, i, signal.value), signal.count, state.model, state.horizon);
             forecast.settle(end.close, state.model);
             state.forecasts.add(forecast);
         }
@@ -112,19 +121,19 @@ final class Demo {
         List<Headline> news = new ArrayList<>();
         if (market == Market.BTC) {
             news.add(new Headline("Spot Bitcoin ETFs record a third day of net inflows", "Sample wire", "",
-                now - 2 * Market.HOUR, 0.76));
+                now - 2 * Market.HOUR, now - 2 * Market.HOUR + 120_000L, 0.76));
             news.add(new Headline("Bitcoin trading volume rises as the U.S. session opens", "Sample wire", "",
-                now - 5 * Market.HOUR, 0.61));
+                now - 5 * Market.HOUR, now - 5 * Market.HOUR + 120_000L, 0.61));
             news.add(new Headline("Investors await the next U.S. inflation release", "Sample wire", "",
-                now - 8 * Market.HOUR, 0));
+                now - 8 * Market.HOUR, now - 8 * Market.HOUR + 120_000L, 0));
         } else {
             String name = market.name;
             news.add(new Headline(name + " trading activity picks up after a quiet session", "Sample wire", "",
-                now - Market.HOUR, 0.34));
+                now - Market.HOUR, now - Market.HOUR + 120_000L, 0.34));
             news.add(new Headline("Markets focus on the upcoming U.S. jobs report", "Sample wire", "",
-                now - 5 * Market.HOUR, 0));
+                now - 5 * Market.HOUR, now - 5 * Market.HOUR + 120_000L, 0));
             news.add(new Headline(name + " sees a dip in daily volume", "Sample wire", "",
-                now - 9 * Market.HOUR, -0.31));
+                now - 9 * Market.HOUR, now - 9 * Market.HOUR + 120_000L, -0.31));
         }
         return news;
     }

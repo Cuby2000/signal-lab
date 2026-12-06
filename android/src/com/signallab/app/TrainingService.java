@@ -63,7 +63,7 @@ public final class TrainingService extends Service {
 
     private void runCycle() {
         AndroidRuntime.runCycle(this).whenComplete((ignored, error) -> mainThread.post(() -> {
-            if (started) mainThread.postDelayed(cycle, TimeUnit.MINUTES.toMillis(2));
+            if (started) mainThread.postDelayed(cycle, TimeUnit.MINUTES.toMillis(1));
         }));
     }
 

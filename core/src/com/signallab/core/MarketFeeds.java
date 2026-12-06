@@ -1,35 +1,23 @@
 package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
-import com.signallab.core.Market.Headline;
 import com.signallab.core.Market.Readings;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
-import javax.xml.parsers.DocumentBuilderFactory;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
-import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 
 final class MarketFeeds {
     private static final String COINBASE = "https://api.exchange.coinbase.com/products/";
@@ -39,23 +27,11 @@ final class MarketFeeds {
     private static final DateTimeFormatter HISTORY_DATE = DateTimeFormatter.ofPattern("MM/dd/uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_DATE = DateTimeFormatter.ofPattern("MMM d, uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.US);
-    private static final Pattern PRICE_OPINION = Pattern.compile(
-        "\\b(predict(?:s|ion|ions|ed)?|forecast(?:s|ing)?|will (?:rally|reach|hit|surge|crash)|"
-        + "could (?:rally|reach|hit|surge|crash)|price target|target price|technical analysis|buy or sell)\\b",
-        Pattern.CASE_INSENSITIVE);
-    private static final Pattern POSITIVE = Pattern.compile(
-        "\\b(gains?|growth|approve[ds]?|approval|beat[s]?|rall(?:y|ies)|surges?|record high|"
-        + "inflows?|rebound[s]?|expansion|adoption|rises?|profit[s]? rise|higher revenue)\\b");
-    private static final Pattern NEGATIVE = Pattern.compile(
-        "\\b(loss(?:es)?|slump[s]?|drops?|falls?|declines?|outflows?|lawsuit[s]?|"
-        + "hacks?|breach|liquidations?|misses?|cuts? guidance|sell.off|ban[s]?|investigation[s]?)\\b");
-    private static final Pattern NEGATION = Pattern.compile("\\b(no|not|without|never|fails to)\\b[^.!?]{0,18}$");
-
     Readings collect(Market market, List<Bar> cached, long now) {
         Readings inputs = new Readings();
         inputs.obtainedAt = now;
         try {
-            inputs.bars = market.crypto() ? cryptoBars(market, cached, now) : stockBars(market, now);
+            inputs.bars = market.crypto() ? cryptoBars(market, cached, now) : stockBars(market, cached, now);
             if (inputs.bars.size() < LearningModel.WARMUP + 1) throw new IOException("Insufficient bars");
         } catch (Exception error) {
             inputs.bars = null;
@@ -74,11 +50,6 @@ final class MarketFeeds {
                 inputs.issues.add("Intraday chart is temporarily unavailable.");
             }
         }
-        try {
-            inputs.news = latestNews(market, now);
-        } catch (Exception error) {
-            inputs.issues.add("Headlines are temporarily unavailable.");
-        }
         return inputs;
     }
 
@@ -91,15 +62,16 @@ final class MarketFeeds {
         TreeMap<Long, Bar> result = new TreeMap<>();
         for (Bar bar : cached) result.put(bar.at, bar);
         addCrypto(result, market, end, now);
-        for (int page = 1; result.size() < 760 && page < 3; page++) {
-            long earlier = end - page * 295 * Market.HOUR;
+        int pages = result.size() < 590 ? 2 : 1;
+        for (int page = 0; result.size() < market.historyLimit() - 12 && page < pages; page++) {
+            long earlier = result.firstKey() - Market.HOUR;
             try {
                 addCrypto(result, market, earlier, now);
             } catch (Exception error) {
                 break;
             }
         }
-        while (result.size() > 900) result.pollFirstEntry();
+        while (result.size() > market.historyLimit()) result.pollFirstEntry();
         return new ArrayList<>(result.values());
     }
 
@@ -131,12 +103,26 @@ final class MarketFeeds {
             true, "", market.source);
     }
 
-    private static List<Bar> stockBars(Market market, long now) throws Exception {
+    private static List<Bar> stockBars(Market market, List<Bar> cached, long now) throws Exception {
         LocalDate end = Sessions.date(now);
+        TreeMap<Long, Bar> bars = new TreeMap<>();
+        for (Bar bar : cached) bars.put(bar.at, bar);
+        addStock(bars, market, end, now);
+        if (!bars.isEmpty() && bars.size() < market.historyLimit() - 8) {
+            try {
+                addStock(bars, market, Sessions.date(bars.firstKey()).minusDays(1), now);
+            } catch (Exception ignored) {
+                // The latest sessions remain usable while an archive page is unavailable.
+            }
+        }
+        while (bars.size() > market.historyLimit()) bars.pollFirstEntry();
+        return new ArrayList<>(bars.values());
+    }
+
+    private static void addStock(TreeMap<Long, Bar> bars, Market market, LocalDate end, long now) throws Exception {
         JSONObject json = nasdaq(market, "historical", "&fromdate=" + end.minusMonths(10)
             + "&todate=" + end + "&limit=240");
         JSONArray rows = json.getJSONObject("tradesTable").getJSONArray("rows");
-        TreeMap<Long, Bar> bars = new TreeMap<>();
         for (int i = 0; i < rows.length(); i++) {
             JSONObject row = rows.getJSONObject(i);
             LocalDate date = LocalDate.parse(row.getString("date"), HISTORY_DATE);
@@ -148,7 +134,6 @@ final class MarketFeeds {
                 Double.isFinite(volume) ? Math.max(0, volume) : 0);
             if (bar.valid()) bars.put(time, bar);
         }
-        return new ArrayList<>(bars.values());
     }
 
     private static JSONObject stockQuote(Market market) throws Exception {
@@ -217,61 +202,7 @@ final class MarketFeeds {
         }
     }
 
-    private static List<Headline> latestNews(Market market, long now) throws Exception {
-        String query = URLEncoder.encode(market.newsQuery + " when:3d", "UTF-8");
-        String feed = request("https://news.google.com/rss/search?q=" + query + "&hl=en-US&gl=US&ceid=US%3Aen");
-        String lowered = feed.toLowerCase(Locale.ROOT);
-        if (lowered.contains("<!doctype") || lowered.contains("<!entity")) throw new IOException("Unexpected XML");
-        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-        factory.setExpandEntityReferences(false);
-        NodeList items = factory.newDocumentBuilder()
-            .parse(new ByteArrayInputStream(feed.getBytes(StandardCharsets.UTF_8))).getElementsByTagName("item");
-        List<Headline> result = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (int i = 0; i < items.getLength(); i++) {
-            Element item = (Element) items.item(i);
-            String title = field(item, "title").replaceAll("\\s+", " ").trim();
-            String source = field(item, "source").trim();
-            String url = field(item, "link").trim();
-            if (source.isEmpty() || !url.startsWith("https://news.google.com/rss/articles/")) continue;
-            if (title.endsWith(" - " + source)) title = title.substring(0, title.length() - source.length() - 3);
-            if (title.length() < 12 || title.length() > 300 || PRICE_OPINION.matcher(title).find()) continue;
-            if (!seen.add(title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", ""))) continue;
-            long published;
-            try {
-                published = ZonedDateTime.parse(field(item, "pubDate"), DateTimeFormatter.RFC_1123_DATE_TIME)
-                    .toInstant().toEpochMilli();
-            } catch (RuntimeException invalidDate) {
-                continue;
-            }
-            if (published > now || now - published > 3 * Market.DAY) continue;
-            result.add(new Headline(title, source, url, published, sentiment(title)));
-        }
-        result.sort(Comparator.comparingLong((Headline n) -> n.at).reversed());
-        return new ArrayList<>(result.subList(0, Math.min(12, result.size())));
-    }
-
-    private static String field(Element item, String name) {
-        NodeList nodes = item.getElementsByTagName(name);
-        return nodes.getLength() == 0 ? "" : nodes.item(0).getTextContent();
-    }
-
-    static double sentiment(String title) {
-        String text = title.toLowerCase(Locale.ROOT);
-        return Math.tanh(0.7 * (matches(POSITIVE, text) - matches(NEGATIVE, text)));
-    }
-
-    private static int matches(Pattern words, String text) {
-        java.util.regex.Matcher matcher = words.matcher(text);
-        int count = 0;
-        while (matcher.find()) {
-            String before = text.substring(Math.max(0, matcher.start() - 26), matcher.start());
-            count += NEGATION.matcher(before).find() ? -1 : 1;
-        }
-        return count;
-    }
-
-    private static String request(String url) throws IOException {
+    static String request(String url) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) URI.create(url).toURL().openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(7500);

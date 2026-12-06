@@ -22,7 +22,7 @@ final class TrainingArchive {
         for (Bar bar : saved) merged.put(bar.at, bar);
         for (Bar bar : added) merged.put(bar.at, bar);
         for (Bar bar : live) merged.put(bar.at, bar);
-        int limit = market.crypto() ? 3_000 : 900;
+        int limit = market.historyLimit();
         while (merged.size() > limit) merged.pollFirstEntry();
         return new ArrayList<>(merged.values());
     }

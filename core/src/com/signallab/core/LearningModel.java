@@ -11,10 +11,12 @@ final class LearningModel {
     static final String[] SIGNALS = {
         "Price momentum", "Trend", "Relative strength", "Volume pressure", "Trading range", "News sentiment"
     };
+    static final int NEWS = SIGNALS.length;
     final double[] weights = new double[SIGNALS.length + 1];
     final double[] squaredGradient = new double[weights.length];
     final Score validation = new Score();
     final Score resolved = new Score();
+    final NewsScore newsScore = new NewsScore();
     int baselineSamples;
     int moveSamples;
     double typicalMove;
@@ -28,20 +30,26 @@ final class LearningModel {
         for (int i = 0; i < squaredGradient.length; i++) squaredGradient[i] = 1;
     }
 
-    static LearningModel fit(Horizon horizon, List<Bar> bars, int limit) {
+    static LearningModel fit(Horizon horizon, List<Bar> bars, int limit, NewsTimeline news) {
+        return fit(horizon, new ReplaySeries(horizon.crypto, bars, news), limit);
+    }
+
+    static LearningModel fit(Horizon horizon, ReplaySeries series, int limit) {
         LearningModel model = new LearningModel();
-        for (int i = WARMUP; i + horizon.bars <= limit; i += horizon.bars) {
-            Bar anchor = bars.get(i);
-            Bar target = bars.get(i + horizon.bars);
-            if (horizon.target(anchor.at) != target.at) continue;
+        for (int i = WARMUP; i + horizon.bars <= limit; i++) {
+            if (!series.hasTarget(i, horizon, limit)) continue;
+            Bar anchor = series.bars.get(i);
+            double[] features = series.inputs(i, series.newsAt(i, horizon));
+            double raw = model.priceProbability(features);
+            Bar target = series.bars.get(i + horizon.bars);
             model.observeMove(anchor.close, target.close);
-            if (target.close == anchor.close) continue;
-            double[] features = inputs(bars, i, 0);
-            double raw = model.raw(features);
-            boolean up = target.close > anchor.close;
-            if (model.baselineSamples >= 12) model.validation.add(model.calibrate(raw, horizon), up);
-            model.update(features, raw, up);
-            model.baselineSamples++;
+            if (target.close != anchor.close) {
+                boolean up = target.close > anchor.close;
+                if (model.baselineSamples >= 12) model.validation.add(model.calibrate(raw, horizon), up);
+                model.update(features, up, 1, false);
+                model.baselineSamples++;
+            }
+            i += horizon.bars - 1;
         }
         return model;
     }
@@ -111,10 +119,22 @@ final class LearningModel {
             Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal };
     }
 
-    double raw(double[] features) {
+    private double priceLogit(double[] features) {
         double logit = 0;
-        for (int i = 0; i < weights.length; i++) logit += weights[i] * features[i];
+        for (int i = 0; i < NEWS; i++) logit += weights[i] * features[i];
+        return logit;
+    }
+
+    private static double probability(double logit) {
         return 1 / (1 + Math.exp(-logit));
+    }
+
+    double priceProbability(double[] features) {
+        return probability(priceLogit(features));
+    }
+
+    double newsProbability(double[] features, double influence) {
+        return probability(priceLogit(features) + influence * weights[NEWS] * features[NEWS]);
     }
 
     double calibrate(double probability, Horizon horizon) {
@@ -137,38 +157,55 @@ final class LearningModel {
         double delta = forecast.probability - (up ? 1 : 0);
         recentError = 0.93 * recentError + delta * delta;
         recentWeight = 0.93 * recentWeight + 1;
-        update(forecast.features, raw(forecast.features), up, 1.6);
-    }
-
-    private void update(double[] features, double probability, boolean up) {
-        update(features, probability, up, 1.0);
-    }
-
-    double replay(double[] features, boolean up, Horizon horizon) {
-        double raw = raw(features);
-        double error = calibrate(raw, horizon) - (up ? 1 : 0);
-        update(features, raw, up, 0.08);
-        return error * error;
-    }
-
-    private void update(double[] features, double probability, boolean up, double rate) {
-        double residual = (up ? 1 : 0) - probability;
-        for (int i = 0; i < weights.length; i++) {
-            double gradient = rate * (residual * features[i] - 0.012 * weights[i]);
-            squaredGradient[i] += gradient * gradient;
-            weights[i] += 0.65 * gradient / Math.sqrt(squaredGradient[i]);
+        if (Double.isFinite(forecast.priceOnly) && Double.isFinite(forecast.withNews)) {
+            newsScore.add(forecast.priceOnly, forecast.withNews, up);
         }
+        update(forecast.features, up, 1.6, true);
     }
 
-    double[] contributions(double[] features) {
+    void learnTrial(double[] features, Bar reference, Bar outcome, double predicted) {
+        observeMove(reference.close, outcome.close);
+        if (outcome.close == reference.close) return;
+        boolean up = outcome.close > reference.close;
+        validation.add(predicted, up);
+        update(features, up, 1, false);
+        baselineSamples++;
+    }
+
+    void replay(double[] features, boolean up) {
+        update(features, up, 0.08, false);
+    }
+
+    private void update(double[] features, boolean up, double rate, boolean live) {
+        double target = up ? 1 : 0;
+        double priceResidual = target - priceProbability(features);
+        double newsResidual = target - newsProbability(features, 1);
+        for (int i = 0; i < NEWS; i++) {
+            updateWeight(i, features[i], priceResidual, rate, live);
+        }
+        if (Math.abs(features[NEWS]) >= 0.02) updateWeight(NEWS, features[NEWS], newsResidual, rate, live);
+    }
+
+    private void updateWeight(int index, double feature, double residual, double rate, boolean live) {
+        double gradient = rate * (residual * feature - 0.012 * weights[index]);
+        double memory = live ? 0.985 : 1;
+        squaredGradient[index] = Math.max(1, memory * squaredGradient[index] + gradient * gradient);
+        weights[index] = Math.max(-8, Math.min(8, weights[index] + 0.65 * gradient / Math.sqrt(squaredGradient[index])));
+    }
+
+    double[] contributions(double[] features, double influence) {
         double[] drivers = new double[SIGNALS.length];
-        for (int i = 0; i < drivers.length; i++) drivers[i] = weights[i + 1] * features[i + 1];
+        for (int i = 0; i < drivers.length; i++) {
+            drivers[i] = weights[i + 1] * features[i + 1];
+        }
+        drivers[NEWS - 1] *= influence;
         return drivers;
     }
 
     JSONObject stats() throws JSONException {
         return new JSONObject().put("baselineSamples", baselineSamples)
             .put("validation", validation.json()).put("resolved", resolved.json())
+            .put("newsScore", newsScore.json())
             .put("moveSamples", moveSamples).put("typicalMove", typicalMove)
             .put("priceSamples", priceSamples).put("priceError", priceError);
     }
@@ -196,6 +233,7 @@ final class LearningModel {
         model.recentWeight = object.optDouble("recentWeight", 0);
         model.validation.read(object.getJSONObject("validation"));
         model.resolved.read(object.getJSONObject("resolved"));
+        model.newsScore.read(object.optJSONObject("newsScore"));
         return model;
     }
 

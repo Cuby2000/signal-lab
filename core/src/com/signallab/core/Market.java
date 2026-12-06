@@ -32,6 +32,7 @@ public enum Market {
     }
 
     public boolean crypto() { return kind.equals("crypto"); }
+    int historyLimit() { return crypto() ? 3_000 : 900; }
 
     public static final class Bar {
         public final long at;
@@ -64,43 +65,36 @@ public enum Market {
 
     static final class Headline {
         final String title, source, url;
-        final long at;
+        final long at, observed;
         final double score;
 
         Headline(String title, String source, String url, long at, double score) {
+            this(title, source, url, at, 0, score);
+        }
+
+        Headline(String title, String source, String url, long at, long observed, double score) {
             this.title = title;
             this.source = source;
             this.url = url;
             this.at = at;
+            this.observed = observed;
             this.score = score;
         }
 
         JSONObject json() throws JSONException {
             return new JSONObject().put("title", title).put("source", source).put("url", url)
-                .put("at", at).put("score", score);
+                .put("at", at).put("observed", observed).put("score", score);
         }
 
         static Headline read(JSONObject item) throws JSONException {
             return new Headline(item.getString("title"), item.getString("source"),
-                item.optString("url"), item.getLong("at"), item.getDouble("score"));
+                item.optString("url"), item.getLong("at"), item.optLong("observed"), item.getDouble("score"));
         }
 
-        static double signal(List<Headline> news, long now) {
-            double sum = 0;
-            double count = 0;
-            for (Headline item : news) {
-                if (item.at > now || now - item.at > 3 * DAY) continue;
-                double weight = Math.exp(-(now - item.at) / (24.0 * HOUR));
-                sum += weight * item.score;
-                count += weight;
-            }
-            return sum / Math.max(1.0, count);
-        }
     }
 
     static final class Readings {
         List<Bar> bars;
-        List<Headline> news;
         JSONObject quote;
         JSONArray intraday;
         long obtainedAt;

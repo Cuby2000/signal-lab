@@ -83,6 +83,10 @@ public final class Preview {
                 liveOpened.set(true);
                 engine.pollQuotes();
                 json(exchange, engine.snapshot(false));
+            } else if (path.equals("/api/news") && method.equals("POST")) {
+                liveOpened.set(true);
+                engine.refreshNews(true);
+                json(exchange, engine.snapshot(false));
             } else if (path.equals("/api/train") && method.equals("POST")) {
                 engine.trainCached(true);
                 json(exchange, engine.trainingProgress());

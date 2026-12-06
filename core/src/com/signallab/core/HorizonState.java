@@ -17,11 +17,8 @@ final class HorizonState {
         this.horizon = horizon;
     }
 
-    void apply(List<Bar> bars, long now) {
-        if (model == null || model.baselineSamples < 12 && model.resolved.total == 0 && forecasts.isEmpty()) {
-            model = LearningModel.fit(horizon, bars, bars.size() - 1);
-        }
-        settle(bars, now);
+    boolean needsBootstrap() {
+        return model == null || model.baselineSamples < 12 && model.resolved.total == 0 && forecasts.isEmpty();
     }
 
     void issue(List<Bar> bars, long now, double[] inputs, int headlines) {
@@ -36,7 +33,7 @@ final class HorizonState {
         while (forecasts.size() > 240 && !forecasts.get(0).status.equals("pending")) forecasts.remove(0);
     }
 
-    private void settle(List<Bar> bars, long now) {
+    void settle(List<Bar> bars, long now) {
         for (Forecast forecast : forecasts) {
             if (!forecast.status.equals("pending") || forecast.target > now) continue;
             Bar actual = at(bars, forecast.target);
@@ -70,6 +67,8 @@ final class HorizonState {
         return new JSONObject().put("id", horizon.id).put("label", horizon.label)
             .put("forecast", forecast == null ? JSONObject.NULL : forecastView(forecast))
             .put("stats", model == null ? new LearningModel().stats() : model.stats())
+            .put("newsInfluence", model == null ? 0 : model.newsScore.influence(horizon))
+            .put("replayNewsScore", training.newsComparison())
             .put("training", training.json());
     }
 

@@ -1,6 +1,7 @@
 package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
+import com.signallab.core.Market.Headline;
 import com.signallab.core.Market.Readings;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -24,16 +25,20 @@ public final class ForecastEngine {
 
     private final Store store;
     private final MarketFeeds feeds = new MarketFeeds();
+    private final NewsFeeds newsFeeds = new NewsFeeds();
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService trainer = Executors.newSingleThreadExecutor();
+    private final ExecutorService newsWorkers = Executors.newFixedThreadPool(4);
     private final EnumMap<Market, InstrumentState> live = new EnumMap<>(Market.class);
     private final EnumMap<Market, InstrumentState> sample = new EnumMap<>(Market.class);
     private CompletableFuture<Void> active;
+    private CompletableFuture<Void> newsRefresh;
     private CompletableFuture<Void> training;
     // Progress reads use this separate lock so charts can update during an atomic replay.
     private volatile TrainingProgress progress = new TrainingProgress(0, 0);
     private long lastAttempt;
     private long lastQuotePoll;
+    private long lastNewsAttempt;
     private long demoAt;
     private long stateRevision;
     private long lastTrainingAttempt;
@@ -67,6 +72,7 @@ public final class ForecastEngine {
         notice = "";
         trainingNote = "";
         lastQuotePoll = 0;
+        lastNewsAttempt = 0;
         progress = new TrainingProgress(0, 0);
     }
 
@@ -119,9 +125,10 @@ public final class ForecastEngine {
             EnumMap<Market, InstrumentState> next = new EnumMap<>(Market.class);
             for (Market market : Market.values()) {
                 InstrumentState copy = InstrumentState.read(market, live.get(market).json());
+                ReplaySeries series = new ReplaySeries(market.crypto(), copy.trainingBars(), copy.timeline);
                 for (HorizonState state : copy.horizons.values()) {
                     batch.focus(market, state.horizon);
-                    examples += state.training.replay(state, copy.trainingBars(), now, batch::example);
+                    examples += state.training.replay(state, series, now, batch);
                     batch.completedHorizon();
                 }
                 next.put(market, copy);
@@ -144,25 +151,28 @@ public final class ForecastEngine {
 
     public synchronized CompletableFuture<Void> refresh(boolean manual) {
         if (!stateReadable) return CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> currentNews = refreshNews(manual);
         if (active != null && !active.isDone()) return active;
         long now = System.currentTimeMillis();
         long minimum = manual ? 20_000 : 12 * 60_000L;
-        if (now >= lastAttempt && now - lastAttempt < minimum) return CompletableFuture.completedFuture(null);
+        if (now >= lastAttempt && now - lastAttempt < minimum) return currentNews;
         lastAttempt = now;
         long revision = stateRevision;
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         for (Market market : Market.values()) {
             List<Bar> cached = new ArrayList<>(live.get(market).bars);
-            futures.add(CompletableFuture.runAsync(() -> {
-                Readings result = feeds.collect(market, cached, System.currentTimeMillis());
-                commit(market, result, revision);
-            }, workers));
+            futures.add(CompletableFuture.supplyAsync(() -> feeds.collect(market, cached, System.currentTimeMillis()), workers)
+                .thenCombine(currentNews, (result, ignored) -> {
+                    commit(market, result, revision);
+                    return null;
+                }));
         }
         active = CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]));
         return active;
     }
 
     public synchronized void pollQuotes() {
+        refreshNews(false);
         if (active != null && !active.isDone()) return;
         long now = System.currentTimeMillis();
         if (now - lastAttempt >= 12 * 60_000L) {
@@ -178,6 +188,61 @@ public final class ForecastEngine {
             futures.add(CompletableFuture.runAsync(() -> pollQuote(market, snapshot.bars, revision), workers));
         }
         active = CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]));
+    }
+
+    public synchronized CompletableFuture<Void> refreshNews(boolean manual) {
+        if (!stateReadable) return CompletableFuture.completedFuture(null);
+        if (newsRefresh != null && !newsRefresh.isDone()) return newsRefresh;
+        long now = System.currentTimeMillis();
+        if (now >= lastNewsAttempt && now - lastNewsAttempt < (manual ? 20_000 : 55_000)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        lastNewsAttempt = now;
+        final long revision = stateRevision;
+        CompletableFuture<List<Headline>> primary = CompletableFuture.supplyAsync(() -> newsFeeds.official(now), newsWorkers);
+        EnumMap<Market, CompletableFuture<List<Headline>>> batches = new EnumMap<>(Market.class);
+        for (Market market : Market.values()) {
+            batches.put(market, primary.thenApplyAsync(official -> {
+                try {
+                    return newsFeeds.collect(market, official, System.currentTimeMillis());
+                } catch (Exception unavailable) {
+                    return null;
+                }
+            }, newsWorkers));
+        }
+        newsRefresh = CompletableFuture.allOf(batches.values().toArray(new CompletableFuture<?>[0]))
+            .thenRun(() -> saveNews(batches, revision));
+        return newsRefresh;
+    }
+
+    private synchronized void saveNews(EnumMap<Market, CompletableFuture<List<Headline>>> batches, long revision) {
+        if (revision != stateRevision) return;
+        EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
+        boolean changed = false;
+        long now = System.currentTimeMillis();
+        for (Market market : Market.values()) {
+            InstrumentState previous = live.get(market);
+            List<Headline> items = batches.get(market).join();
+            if (items == null) {
+                previous.newsUnavailable = true;
+                continue;
+            }
+            InstrumentState updated = previous.withNews(items, now);
+            if (previous.sameNews(updated)) {
+                previous.newsCheckedAt = now;
+                previous.newsUnavailable = false;
+            } else {
+                changed = true;
+                next.put(market, updated);
+            }
+        }
+        if (!changed) return;
+        try {
+            store.write(encodeState(next));
+            live.putAll(next);
+        } catch (IOException | JSONException error) {
+            notice = "New headlines could not be saved. Previous news is available.";
+        }
     }
 
     private void pollQuote(Market market, List<Bar> bars, long revision) {
@@ -262,6 +327,7 @@ public final class ForecastEngine {
         return new JSONObject().put("mode", demo ? "demo" : "live").put("now", now)
             .put("checkedAt", demo ? demoAt : lastAttempt).put("markets", markets)
             .put("training", !demo && training != null && !training.isDone())
+            .put("newsRefreshing", !demo && newsRefresh != null && !newsRefresh.isDone())
             .put("trainingNote", demo ? "" : trainingNote)
             .put("refreshing", !demo && active != null && !active.isDone()).put("notice", demo ? "" : notice)
             .toString();

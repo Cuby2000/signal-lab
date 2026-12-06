@@ -20,6 +20,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 import com.signallab.core.ForecastEngine;
+import com.signallab.core.NewsFeeds;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -257,6 +258,11 @@ public final class MainActivity extends Activity {
             return snapshot(false);
         }
 
+        @JavascriptInterface public String refreshNews() {
+            if (online()) AndroidRuntime.engine(MainActivity.this).refreshNews(true);
+            return snapshot(false);
+        }
+
         @JavascriptInterface public boolean online() {
             return AndroidRuntime.online(MainActivity.this);
         }
@@ -299,10 +305,8 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface public void openArticle(String article) {
+            if (!NewsFeeds.permittedLink(article)) return;
             Uri uri = Uri.parse(article);
-            String path = uri.getPath();
-            if (!"https".equals(uri.getScheme()) || !"news.google.com".equals(uri.getHost())
-                || uri.getPort() != -1 || path == null || !path.startsWith("/rss/articles/")) return;
             runOnUiThread(() -> {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));

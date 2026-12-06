@@ -300,7 +300,7 @@ function renderForecast(asset) {
   const drivers = top.slice(0, 2).map((factor) =>
     `<span class="driver ${factor.value < 0 ? "down" : ""}">${icon(factor.value >= 0 ? "arrow_upward" : "arrow_downward")}${escapeText(factor.label)}</span>`);
   if (forecast.headlines > 0 && !top.slice(0, 2).some((item) => item.label === "News sentiment")) {
-    drivers.push(`<span class="driver">${icon("article")}${forecast.headlines} headlines</span>`);
+    drivers.push(`<span class="driver">${icon("article")}${forecast.headlines} headlines checked</span>`);
   }
   const targetLine = expired ? `Target close · ${targetTime}` : `Evaluates at ${targetTime}`;
   const pending = forecast.status === "pending";
@@ -328,6 +328,9 @@ function renderForecast(asset) {
           <span aria-hidden="true">→</span><span><small>Calibrated confidence</small><strong>${confidence(forecast)}</strong></span></div>
           <p>Past performance and sample size kept ${percent(evidence.weight)} of the signal’s distance from 50%. The model used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
           '<p>This earlier forecast has saved signals and confidence. New forecasts also save their calibration evidence.</p>'}
+        ${Number.isFinite(evidence?.priceOnly) ? `<p>${evidence.newsInfluence > 0 ?
+          `The forecast applies ${percent(evidence.newsInfluence)} of the learned headline effect.` :
+          "Price-only model selected while headline performance is evaluated."}</p>` : ""}
         ${top.length ? `<ul class="confidence-factors">${top.map((factor) =>
           `<li><span>${escapeText(factor.label)}</span><strong>${factor.value > 0 ? "Upside" : "Downside"}</strong></li>`).join("")}</ul>` : ""}
       </details>
@@ -512,6 +515,16 @@ function renderTraining(assets) {
     ${mode === "live" ? `<div class="batch-monitor" id="batch-monitor">
       <div class="batch-head"><div><h3>Training monitor</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">0 examples</strong></div>
       <progress id="batch-progress" value="0" max="1" aria-label="Batch progress"></progress>
+      <div id="replay-trial" class="replay-trial" hidden>
+        <div class="batch-head"><h3>Latest blind trial</h3><span id="trial-market"></span></div>
+        <div class="trial-values">
+          <div><small>Inputs through</small><strong id="trial-inputs"></strong><span id="trial-news"></span></div>
+          <div><small>Model’s guess</small><strong id="trial-guess"></strong></div>
+          <div><small>Revealed close</small><strong id="trial-answer"></strong><span id="trial-target"></span></div>
+        </div>
+        <canvas id="trial-chart" role="img" aria-label="Known historical prices and the revealed close"></canvas>
+        <div class="chart-key"><span><i></i>Known candle history</span><span><i></i>Revealed outcome</span></div>
+      </div>
       <div class="batch-plot-head"><span>Replay probability error</span><strong id="batch-error">—</strong></div>
       <canvas id="batch-chart" role="img" aria-label="Probability error during historical replay"></canvas>
       <p class="batch-note">Each point averages up to four examples before the model’s updates. The dashed line marks 50–50 guessing error.</p>
@@ -521,7 +534,7 @@ function renderTraining(assets) {
       <div><strong>${number(total.examples)}</strong><span>Examples replayed</span></div>
       <div><strong>${number(total.passes)}</strong><span>Completed passes</span></div>
     </div>
-    <p class="training-note">${escapeText(state.trainingNote || "Replay uses older price and volume, including offline. Scored forecast accuracy is tracked independently.")}</p>
+    <p class="training-note">${escapeText(state.trainingNote || "Replay guesses from the candles and headlines available at the cutoff, then reveals the target close.")}</p>
     <details class="training-breakdown"><summary>Training by market and horizon</summary>${assets.flatMap((asset) => horizonChoices(asset).map((item) => {
       const training = item.training || {};
       const last = training.lastAt ? ` · Last batch ${number(training.lastCount)}` : "";
@@ -554,9 +567,50 @@ function renderNews() {
       if (!unique.has(item.title)) unique.set(item.title, item);
     });
   const items = Array.from(unique.values());
+  const focus = newsFilter === "all" ? market(selected) || assets[0] : assets[0];
+  const last = assets.reduce((latest, asset) => Math.max(latest, asset.newsCheckedAt || 0), 0);
+  const status = mode === "demo" ? "Sample headlines" :
+    !connected ? "Offline · Saved headlines" : state.newsRefreshing ? "Checking publishers…" :
+      assets.every(asset => asset.newsUnavailable) ? "Feeds unavailable · Saved headlines" :
+        last ? `Checked ${relative(last).toLowerCase()}` : "Waiting for a news check";
   return `<section class="panel large-panel feed-panel">
-    <div class="toolbar"><h2>Latest headlines</h2>${selectMarkets("news-filter", newsFilter)}</div>
-    ${items.length ? headlines(items) : blank("No headlines available", "Check a different market or refresh the feed.", "article")}
+    <div class="toolbar"><div><h2>Latest headlines</h2><p class="news-check" role="status">${status}</p></div>
+      <div class="filters">${selectMarkets("news-filter", newsFilter)}
+      <button class="primary-button" type="button" data-action="refresh-news"${mode === "live" && (state.newsRefreshing || !connected) ? " disabled" : ""}>${icon("refresh")}Refresh news</button></div>
+    </div>
+    ${items.length ? headlines(items) : blank("No recent eligible headlines", "Check a different market or refresh the feed.", "article")}
+  </section>${focus ? newsImpact(focus) : ""}`;
+}
+
+function newsImpact(asset) {
+  const impact = asset.newsImpact || {};
+  const returnValue = (value) => Number.isFinite(value) ? changeBadge(value, true) : '<span class="neutral">Pending</span>';
+  const cells = horizonChoices(asset).map((horizon) => {
+    const live = horizon.stats.newsScore || {};
+    const replay = horizon.replayNewsScore || {};
+    const paired = live.total ? live : replay;
+    const priceError = paired.total ? (paired.priceError / paired.total).toFixed(3) : "—";
+    const newsError = paired.total ? (paired.newsError / paired.total).toFixed(3) : "—";
+    const label = live.total ? `${live.total} live` : replay.total ? `${replay.total} replay` : "Awaiting pairs";
+    return `<div class="news-evidence-row"><strong>${escapeText(horizon.label)}</strong>
+      <span>${priceError}</span><span>${newsError}</span><span>${label}</span>
+      <span>${horizon.newsInfluence > 0 ? percent(horizon.newsInfluence) :
+        live.total >= 8 * Number.parseInt(horizon.id, 10) ? "Price only" : "Collecting evidence"}</span></div>`;
+  }).join("");
+  return `<section class="panel large-panel news-impact">
+    <div class="toolbar"><div><h2>${escapeText(asset.name)} · News and market moves</h2>
+      <p>Observed moves from the first completed close after each headline was captured.</p></div>
+      <span class="tag neutral">${impact.tracked || 0} tracked</span></div>
+    ${impact.items?.length ? `<div class="reaction-row news-table-head">
+       <span>Headline</span><span>${escapeText(impact.shortLabel)}</span><span>${escapeText(impact.longLabel)}</span></div>
+      ${impact.items.map(item => `<div class="reaction-row"><div><strong>${escapeText(item.title)}</strong>
+        <small>${escapeText(item.source)} · Captured ${relative(item.at).toLowerCase()}</small></div>
+        <span>${returnValue(item.shortMove)}</span><span>${returnValue(item.longMove)}</span></div>`).join("")}` :
+      blank("Waiting for captured headlines", "Market moves will appear as target closes arrive.", "insights")}
+  </section><section class="panel large-panel news-impact">
+    <div class="toolbar"><div><h2>Does news help?</h2><p>Paired probability error on the same outcomes. Lower is better. Live pairs control the influence applied to forecasts.</p></div></div>
+    <div class="news-evidence-row news-table-head"><span>Horizon</span><span>Price only</span><span>With news</span><span>Checks</span><span>Influence</span></div>
+    ${cells}
   </section>`;
 }
 
@@ -575,7 +629,7 @@ function renderSettings() {
         ${native ? `<select class="filter" id="training-interval" aria-label="Scheduled training interval">${[[0, "Off"], [15, "About 15 min"], [30, "About 30 min"]].map(([value, label]) =>
           `<option value="${value}"${minutes === value ? " selected" : ""}>${label}</option>`).join("")}</select>` : ""}
       </div>
-      ${native ? `<div class="setting-row"><div><strong>Continuous training</strong><p>${continuous ? "Active. Stop the session here or from its notification." : "Start a session that replays saved candles about every two minutes."}</p></div>
+      ${native ? `<div class="setting-row"><div><strong>Continuous training</strong><p>${continuous ? "Active. Stop the session here or from its notification." : "Replay saved history and check news about once a minute while the session runs."}</p></div>
         <button class="primary-button" type="button" data-action="continuous">${continuous ? "Stop session" : "Start session"}</button></div>` : ""}
       <div class="setting-row"><div><strong>Last live check</strong><p>${mode === "live" && state.checkedAt ? timestamp.format(state.checkedAt) : "Switch to live feeds to see the last check."}</p></div></div>
       ${native ? `<div class="setting-row backup-row"><div><strong>Learning backup</strong><p>Save or restore your model and forecast history.</p></div>
@@ -586,7 +640,7 @@ function renderSettings() {
     </section>
     <section class="panel settings-panel large-panel">
       <h2>About the forecasts</h2>
-      <details open><summary>Inputs and data sources</summary><p>Coinbase Exchange supplies crypto trades and hourly candles. Nasdaq supplies U.S. equity quotes and regular-session prices, which may be delayed. Recent headlines come from Google News RSS.</p></details>
+      <details open><summary>Inputs and data sources</summary><p>Coinbase Exchange and Nasdaq supply candles and quotes. News combines selected financial publishers with releases from the Federal Reserve, SEC, and company newsrooms.</p></details>
       <details><summary>How the model learns</summary><p>The model fits patterns in momentum, trend, relative strength, volume, trading ranges, and headline tone. Each new forecast is scored against the matching closing price. Correct and incorrect outcomes both update the model. Flat closes and missing prices are excluded from accuracy.</p></details>
       <details><summary>What confidence means</summary><p>Confidence estimates the chance of finishing above or below the reference close. Past forecast results help calibrate it toward 50%. The estimated close combines the directional signal with typical price moves for the selected horizon.</p></details>
       <details><summary>When background training runs</summary><p>Scheduled training runs when Android allows it, including with saved data offline. Continuous sessions use a foreground service and are subject to Android’s time limits. Reopen Signal Lab after a force stop to resume scheduled training.</p></details>
@@ -596,7 +650,20 @@ function renderSettings() {
 
 function safeArticle(url) {
   if (typeof url !== "string") return false;
-  return url.startsWith("https://news.google.com/rss/articles/");
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password) return false;
+    const paths = {
+      "news.google.com": ["/rss/articles/"],
+      "www.federalreserve.gov": ["/newsevents/"],
+      "www.sec.gov": ["/newsroom/", "/news/"],
+      "www.apple.com": ["/newsroom/"],
+      "nvidianews.nvidia.com": ["/news/"]
+    };
+    return (paths[parsed.hostname] || []).some(path => parsed.pathname.startsWith(path));
+  } catch {
+    return false;
+  }
 }
 
 function visiblePoints(asset, forecast) {
@@ -897,6 +964,63 @@ function renderTrainingProgress() {
   const button = monitor.closest(".training-card").querySelector('[data-action="train"]');
   if (button) button.disabled = active;
   drawTrainingTrace(byId("batch-chart"), progress?.trace || []);
+  renderTrial(progress?.trial);
+}
+
+function renderTrial(trial) {
+  const card = byId("replay-trial");
+  if (!card) return;
+  card.hidden = !trial;
+  if (!trial) return;
+  byId("trial-market").textContent = `${trial.market} · ${trial.horizon}`;
+  byId("trial-inputs").textContent = timestamp.format(trial.referenceAt);
+  byId("trial-news").textContent = `${trial.news} known headlines`;
+  const up = trial.up >= 0.5;
+  byId("trial-guess").textContent = `${percent(up ? trial.up : 1 - trial.up)} ${up ? "up" : "down"}`;
+  byId("trial-answer").textContent = trial.revealed ? money(trial.revealed) : "Hidden";
+  byId("trial-target").textContent = timestamp.format(trial.target);
+  drawTrialGraph(byId("trial-chart"), trial);
+}
+
+function drawTrialGraph(canvas, trial) {
+  const { context, width, height } = canvasContext(canvas);
+  if (width < 18 || !trial.graph?.length) return;
+  const revealed = trial.revealed ? ((trial.revealed / trial.reference) - 1) * 100 : 0;
+  const min = Math.min(0, revealed, ...trial.graph);
+  const max = Math.max(0, revealed, ...trial.graph);
+  const span = Math.max(0.05, max - min);
+  const top = 7, floor = height - 8, right = width - 6;
+  const split = width * 0.76;
+  const y = value => floor - ((value - min + span * .12) / (span * 1.24)) * (floor - top);
+  const points = trial.graph.map((value, i) => [4 + (split - 4) * i / Math.max(1, trial.graph.length - 1), y(value)]);
+  context.fillStyle = "#f1ecfc";
+  context.fillRect(split, top, right - split, floor - top);
+  context.beginPath();
+  context.setLineDash([3, 4]);
+  context.moveTo(4, y(0));
+  context.lineTo(right, y(0));
+  context.strokeStyle = "#c0b7d2";
+  context.stroke();
+  context.setLineDash([]);
+  context.beginPath();
+  trace(context, points);
+  context.lineWidth = 2;
+  context.strokeStyle = "#7954e7";
+  context.stroke();
+  if (trial.revealed) {
+    const tone = revealed < 0 ? "#bf5567" : "#287d60";
+    context.beginPath();
+    context.setLineDash([4, 4]);
+    context.moveTo(split, y(0));
+    context.lineTo(right, y(revealed));
+    context.strokeStyle = tone;
+    context.stroke();
+    context.setLineDash([]);
+    context.beginPath();
+    context.arc(right, y(revealed), 3.5, 0, Math.PI * 2);
+    context.fillStyle = tone;
+    context.fill();
+  }
 }
 
 function drawTrainingTrace(canvas, traceData) {
@@ -1001,6 +1125,7 @@ async function api(operation) {
   if (native) {
     if (operation === "refresh") return JSON.parse(native.refresh());
     if (operation === "quotes") return JSON.parse(native.pollQuotes());
+    if (operation === "news") return JSON.parse(native.refreshNews());
     return JSON.parse(native.snapshot(mode === "demo"));
   }
   const snapshot = operation === "snapshot";
@@ -1016,13 +1141,13 @@ async function load(operation = "snapshot", quiet = false) {
   const request = ++version;
   clearTimeout(poll);
   try {
-    if (!connected && (operation === "refresh" || operation === "quotes")) operation = "snapshot";
+    if (!connected && (operation === "refresh" || operation === "quotes" || operation === "news")) operation = "snapshot";
     const next = await api(operation);
     if (request !== version || next.mode !== mode) return;
     unreachable = false;
     state = next;
     render();
-    if (next.refreshing || next.training) poll = setTimeout(() => load("snapshot", true), 1200);
+    if (next.refreshing || next.training || next.newsRefreshing) poll = setTimeout(() => load("snapshot", true), 1200);
   } catch (error) {
     if (request !== version) return;
     if (!native && connected) unreachable = true;
@@ -1145,6 +1270,10 @@ document.addEventListener("click", (event) => {
     case "all-news":
       newsFilter = selected;
       location.hash = "news";
+      break;
+    case "refresh-news":
+      if (mode === "demo") load("snapshot");
+      else if (connected) load("news");
       break;
     case "shuffle":
       randomOrder = shuffledSymbols();
