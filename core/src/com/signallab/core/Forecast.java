@@ -46,7 +46,7 @@ final class Forecast {
         withNews = evidence == null ? Double.NaN : evidence.withNews;
     }
 
-    void settle(double close, LearningModel model) {
+    void settle(double close, LearningModel model, Horizon horizon) {
         actual = close;
         model.observeClose(this, close);
         if (price == close) {
@@ -55,7 +55,7 @@ final class Forecast {
         }
         boolean up = close > price;
         status = (probability >= 0.5) == up ? "correct" : "missed";
-        model.learn(this, up);
+        model.learn(this, up, horizon);
     }
 
     void compare(ForecastComparison comparison) {
@@ -136,7 +136,9 @@ final class Forecast {
                 case "NEUTRAL": alternative = 0.5; break;
                 default: return legacy;
             }
-            return Math.max(0.01, Math.min(0.99, legacy + blendWeight * (alternative - legacyPrice)));
+            if (!Double.isFinite(alternative) || alternative < 0 || alternative > 1) return legacy;
+            // A convex mixture cannot amplify disagreement or double-count news.
+            return Math.max(0.01, Math.min(0.99, (1 - blendWeight) * legacy + blendWeight * alternative));
         }
 
         Evidence(double raw, double weight, int historical, int live, double priceOnly, double withNews, double newsInfluence,
