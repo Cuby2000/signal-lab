@@ -291,6 +291,7 @@ function renderChart(asset) {
         ${escapeText(item.label)}${available ? `<small>${confidence(item.forecast)}</small>` : ""}</button>`;
     }).join("")}</div></div>
     ${metrics}
+    ${mode === "live" && asset.fresh && asset.kind === "crypto" && Number.isFinite(asset.quote?.spreadBps) ? `<p class="section-note">Coinbase spread ${asset.quote.spreadBps.toFixed(1)} bps${Number.isFinite(asset.quote.crossVenueBps) && Date.now() - asset.quote.secondaryCaptured <= 120_000 ? ` · Kraken divergence ${asset.quote.crossVenueBps.toFixed(1)} bps${Number.isFinite(asset.quote.bookImbalance) ? ` · Kraken best-level imbalance ${Math.round(100 * asset.quote.bookImbalance)}%` : ""}` : " · Secondary check unavailable"}</p>` : ""}
     <div class="chart-frame"><canvas id="main-chart" tabindex="0" role="img" aria-label="${escapeText(asset.name)} price during ${pointLabel}.${escapeText(overlay)} Use arrow keys to inspect prices and the forecast."></canvas><div class="chart-tip" id="chart-tip" hidden></div></div>
     ${forecast ? '<div class="chart-key"><span><i></i>Observed price</span><span><i></i>Forecast window</span></div>' : ""}
     <div class="chart-footer"><span><i class="feed-dot ${horizon.minute ? (minuteFresh ? "good" : "idle") : dot}"></i>${horizon.minute ? minuteLabel : horizon.daily ?
@@ -348,6 +349,7 @@ function renderForecast(asset) {
       <div class="confidence-ring" style="--meter:${confidence(forecast)}" aria-label="${confidence(forecast)} confidence"><span>${confidence(forecast)}</span></div>
       <div class="confidence-copy"><h3>Model confidence</h3><p>${strength} · ${pending && !expired ? "Outcome pending" : expired && pending ? "Awaiting price" : resultText(forecast.status)}</p></div>
     </div>
+    ${forecast.regime ? `<p class="outlook-caption">Market regime: ${escapeText(forecast.regime)}</p>` : ""}
     <p class="forecast-footer">${icon("schedule")}${targetLine}${mode === "live" && (!connected || unreachable) ? " · Saved forecast" : ""}</p>
     <div class="driver-area"><h3>Confidence reason</h3><p class="forecast-reason">${reason}</p>
       <div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div>
@@ -617,6 +619,7 @@ function renderTraining(assets) {
       return `<div class="training-market"><strong>${asset.symbol} · ${escapeText(item.label)}</strong>
         <span>${number(training.uniqueLessons)} lessons · ${history.checks || 0} historical / ${live.checks || 0} live checks
         ${history.checks ? `<small>Historical error · ${history.model.toFixed(3)} adaptive / ${history.legacy.toFixed(3)} original / ${history.baseline.toFixed(3)} up rate</small>` : ""}
+        ${training.candidatePending ? `<small>Candidate held for validation · ${training.shadowChecks || 0}/36 paired forward checks${Number.isFinite(training.candidateBrier) ? ` · Brier ${training.candidateBrier.toFixed(3)} vs ${training.championBrier.toFixed(3)} incumbent` : ""}</small>` : ""}
         ${live.checks ? `<small>Live error · ${live.model.toFixed(3)} adaptive / ${live.legacy.toFixed(3)} original / ${live.baseline.toFixed(3)} up rate</small>` : ""}</span>
         <span>${adaptive.influence > 0 ? `${percent(adaptive.influence)} ${trainingMethods[adaptive.method]}` : "Original model"}</span></div>`;
     })).join("")}</details>
