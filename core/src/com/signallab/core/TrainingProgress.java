@@ -12,6 +12,7 @@ final class TrainingProgress {
     private final int total;
     private final List<double[]> trace = new ArrayList<>();
     private final List<Run> runs = new ArrayList<>();
+    private final List<Trial> recentTrials = new ArrayList<>();
     private String phase;
     private long ended;
     private int completed, examples, scored, trained, skipped, checkpoints;
@@ -86,6 +87,11 @@ final class TrainingProgress {
     }
 
     synchronized void completedHorizon(String status) {
+        if (trial != null && trial.revealed > 0 && (recentTrials.isEmpty() || recentTrials.get(recentTrials.size() - 1) != trial)) {
+            trial.detach();
+            recentTrials.add(trial);
+            if (recentTrials.size() > 16) recentTrials.remove(0);
+        }
         current.done = true;
         current.status = status;
         completed++;
@@ -105,6 +111,8 @@ final class TrainingProgress {
         if (scored % GROUP_SIZE > 0) chart.put(LearningModel.vector(errors()));
         JSONArray activity = new JSONArray();
         for (Run run : runs) activity.put(run.json());
+        JSONArray recent = new JSONArray();
+        for (Trial sample : recentTrials) recent.put(sample.json());
         long elapsed = started == 0 ? 0 : Math.max(0, (ended > 0 ? ended : System.currentTimeMillis()) - started);
         return new JSONObject().put("started", started).put("phase", phase).put("elapsed", elapsed)
             .put("market", current == null ? "" : current.market).put("horizon", current == null ? "" : current.horizon)
@@ -114,6 +122,7 @@ final class TrainingProgress {
             .put("legacyError", scored == 0 ? JSONObject.NULL : legacyError / scored)
             .put("baselineError", scored == 0 ? JSONObject.NULL : baselineError / scored)
             .put("trace", chart).put("activity", activity)
+            .put("recentTrials", recent).put("models", new JSONArray(java.util.Arrays.asList(AdaptiveModel.MODEL_LABELS)))
             .put("trial", trial == null ? JSONObject.NULL : trial.json()).toString();
     }
 

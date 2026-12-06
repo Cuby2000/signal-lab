@@ -2,6 +2,7 @@ package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
 import java.util.List;
+import java.util.Collections;
 
 final class ReplaySeries {
     final List<Bar> bars;
@@ -10,6 +11,8 @@ final class ReplaySeries {
     private final int[] consecutive;
     private final int[] featureWindow;
     private final boolean minute;
+    private final long step;
+    private final List<Bar> leader;
 
     ReplaySeries(boolean crypto, List<Bar> bars, NewsTimeline timeline) {
         this(crypto, false, bars, timeline);
@@ -20,9 +23,15 @@ final class ReplaySeries {
     }
 
     ReplaySeries(long step, List<Bar> bars, NewsTimeline timeline) {
+        this(step, bars, timeline, Collections.emptyList());
+    }
+
+    ReplaySeries(long step, List<Bar> bars, NewsTimeline timeline, List<Bar> leader) {
         this.bars = bars;
         this.timeline = timeline;
         this.minute = step == Market.MINUTE;
+        this.step = step;
+        this.leader = leader;
         technical = new double[bars.size()][];
         consecutive = new int[bars.size()];
         featureWindow = new int[bars.size()];
@@ -55,8 +64,39 @@ final class ReplaySeries {
     }
 
     double[] technicalAt(int reference) {
-        if (technical[reference] == null) technical[reference] = LearningModel.inputs(bars, reference, 0, minute);
+        if (technical[reference] == null) {
+            double[] features = LearningModel.inputs(bars, reference, 0, minute);
+            features[LearningModel.LEADER] = leaderSignal(leader, bars.get(reference).at, step);
+            technical[reference] = features;
+        }
         return technical[reference];
+    }
+
+    static double leaderSignal(List<Bar> leader, long cutoff, long step) {
+        int low = 0, end = leader.size();
+        while (low < end) {
+            int mid = (low + end) >>> 1;
+            if (leader.get(mid).at < cutoff) low = mid + 1;
+            else end = mid;
+        }
+        int newest = low - 1;
+        if (newest < 4) return 0;
+        Bar current = leader.get(newest);
+        Bar earlier = leader.get(newest - 4);
+        if (step > 0) {
+            if (cutoff - current.at > 2 * step || current.at - earlier.at != 4 * step) return 0;
+        } else {
+            if (Sessions.nextClose(current.at) != cutoff) return 0;
+            for (int i = newest - 4; i < newest; i++) {
+                if (Sessions.nextClose(leader.get(i).at) != leader.get(i + 1).at) return 0;
+            }
+        }
+        double variation = 0;
+        for (int i = newest - 3; i <= newest; i++) {
+            double change = Math.log(leader.get(i).close / leader.get(i - 1).close);
+            variation += change * change;
+        }
+        return Math.tanh(Math.log(current.close / earlier.close) / Math.max(0.0001, 2 * Math.sqrt(variation)));
     }
 
     boolean continuousAtEnd() {

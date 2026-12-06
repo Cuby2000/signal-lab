@@ -20,6 +20,8 @@ final class HistoricalTraining {
     private WalkForward published;
     private int shadowChecks;
     private double shadowCandidateError, shadowChampionError;
+    private double shadowDifferenceSquares;
+    private JSONObject audit;
     private static final int PROMOTION_CHECKS = 36;
     private static final double PROMOTION_MARGIN = 0.002;
     private NewsScore previousNews = new NewsScore();
@@ -45,7 +47,7 @@ final class HistoricalTraining {
 
     boolean needed(List<Bar> bars, Horizon horizon) {
         if (bars.size() <= LearningModel.WARMUP + horizon.bars) return false;
-        return walk == null || rebuild || olderCoverage(bars, horizon)
+        return walk == null || rebuild || (audit == null && ForecastAudit.enough(bars.size(), horizon)) || olderCoverage(bars, horizon)
             || walk.checkedAt < bars.get(bars.size() - 1).at;
     }
 
@@ -57,10 +59,16 @@ final class HistoricalTraining {
 
     int replay(Horizon horizon, ReplaySeries series, long now, TrainingProgress batch) throws JSONException {
         if (!needed(series.bars, horizon)) return 0;
+        if (audit == null && ForecastAudit.enough(series.bars.size(), horizon)) {
+            batch.phase("auditing");
+            audit = ForecastAudit.run(series, horizon);
+            batch.phase("replaying");
+        }
         if (walk == null || rebuild || olderCoverage(series.bars, horizon)) {
             // A rebuild has its own evidence. Finish it before replacing a newer published model.
             shadowChecks = 0;
             shadowCandidateError = shadowChampionError = 0;
+            shadowDifferenceSquares = 0;
             walk = new WalkForward();
             walk.oldest = series.bars.get(0).at;
             rebuild = false;
@@ -84,10 +92,15 @@ final class HistoricalTraining {
             double legacy = walk.legacy.calibrate(walk.legacy.priceProbability(features), horizon);
             double withNews = walk.legacy.calibrate(walk.legacy.newsProbability(features, 1), horizon);
             double baseline = guess.parts[2];
+            double call = (guess.probability + legacy) / 2;
+            double estimate = walk.legacy.estimateClose(anchor.close, call);
+            double[] range = walk.quality.interval(estimate);
             boolean evaluate = walk.trials >= WARMUP_CHECKS;
             int target = reference + horizon.bars;
             batch.guess(series, reference, horizon.target(anchor.at), guess, features, news.count);
             Bar close = series.bars.get(target);
+            if (evaluate) walk.quality.add(anchor.at, close.at, call, estimate, anchor.close, close.close,
+                range == null ? Double.NaN : range[0], range == null ? Double.NaN : range[1]);
             batch.reveal(close.close, evaluate ? guess.probability : Double.NaN, legacy, baseline);
             if (close.close != anchor.close) {
                 boolean up = close.close > anchor.close;
@@ -99,6 +112,8 @@ final class HistoricalTraining {
                     double champion = published.adaptive.guess(features).probability - actual;
                     shadowCandidateError += challenger * challenger;
                     shadowChampionError += champion * champion;
+                    double improvement = champion * champion - challenger * challenger;
+                    shadowDifferenceSquares += improvement * improvement;
                     shadowChecks++;
                 }
                 if (evaluate) {
@@ -125,8 +140,7 @@ final class HistoricalTraining {
             walk.checkedAt = series.bars.get(limit).at;
         }
         if (complete && walk.adaptive.lessons >= WARMUP_CHECKS) {
-            if (published == null || walk == published || (shadowChecks >= PROMOTION_CHECKS &&
-                    (shadowChampionError - shadowCandidateError) / shadowChecks >= PROMOTION_MARGIN)) {
+            if (published == null || walk == published || promotionSupported()) {
                 published = walk;
             }
         }
@@ -134,6 +148,13 @@ final class HistoricalTraining {
         lastCount = count;
         lastAt = now;
         return count;
+    }
+
+    private boolean promotionSupported() {
+        if (shadowChecks < PROMOTION_CHECKS) return false;
+        double mean = (shadowChampionError - shadowCandidateError) / shadowChecks;
+        double variance = Math.max(0, shadowDifferenceSquares / shadowChecks - mean * mean);
+        return mean - 1.282 * Math.sqrt(variance / (shadowChecks - 1)) >= PROMOTION_MARGIN;
     }
 
     private int learnThrough(ReplaySeries series, Horizon horizon, int reference, int through, TrainingProgress batch) {
@@ -179,6 +200,17 @@ final class HistoricalTraining {
         return published == null ? null : published.adaptive;
     }
 
+    ForecastQuality quality() {
+        if (published != null && published.quality.count() > 0) return published.quality;
+        return walk == null ? null : walk.quality;
+    }
+
+    JSONObject qualityView() throws JSONException {
+        ForecastQuality history = quality();
+        return new JSONObject().put("historical", history == null ? new ForecastQuality().view() : history.view())
+            .put("audit", audit == null ? JSONObject.NULL : audit);
+    }
+
     ForecastComparison.Preference preference(ForecastComparison live) {
         if (published == null) return ForecastComparison.Preference.ORIGINAL;
         if (live.total >= 12) return live.preference(12, 0.8);
@@ -211,7 +243,8 @@ final class HistoricalTraining {
         JSONObject data = counters().put("rebuild", rebuild).put("archiveRevision", archiveRevision)
             .put("previousNews", previousNews.json())
             .put("shadowChecks", shadowChecks).put("shadowCandidateError", shadowCandidateError)
-            .put("shadowChampionError", shadowChampionError);
+            .put("shadowChampionError", shadowChampionError).put("shadowDifferenceSquares", shadowDifferenceSquares)
+            .put("audit", audit == null ? JSONObject.NULL : audit);
         if (walk != null) data.put("walkForward", walk.json());
         if (published != null) {
             if (walk == published) data.put("publishedCurrent", true);
@@ -231,9 +264,13 @@ final class HistoricalTraining {
         shadowChecks = data.optInt("shadowChecks");
         shadowCandidateError = data.optDouble("shadowCandidateError", 0);
         shadowChampionError = data.optDouble("shadowChampionError", 0);
+        shadowDifferenceSquares = data.optDouble("shadowDifferenceSquares", shadowChecks * 0.02);
+        audit = data.optJSONObject("audit");
         archiveRevision = data.optInt("archiveRevision");
-        walk = WalkForward.read(data.optJSONObject("walkForward"));
+        JSONObject previousWalk = data.optJSONObject("walkForward");
+        walk = WalkForward.read(previousWalk);
         published = data.optBoolean("publishedCurrent") ? walk : WalkForward.read(data.optJSONObject("published"));
+        if (previousWalk != null && !previousWalk.has("quality")) rebuild = true;
         previousNews.read(data.has("previousNews") ? data.optJSONObject("previousNews") : data.optJSONObject("completedNews"));
         if (previousNews.total == 0) previousNews.read(data.optJSONObject("currentNews"));
     }
@@ -243,6 +280,7 @@ final class HistoricalTraining {
         LearningModel legacy = new LearningModel();
         final ForecastComparison comparison = new ForecastComparison();
         final NewsScore news = new NewsScore();
+        final ForecastQuality quality = new ForecastQuality();
         long oldest, cursor, learnedThrough, checkedAt, lastUsed;
         int trials, skipped;
         boolean caughtUp, tailReady;
@@ -252,7 +290,7 @@ final class HistoricalTraining {
                 .put("checkedAt", checkedAt).put("lastUsed", lastUsed).put("trials", trials).put("skipped", skipped)
                 .put("caughtUp", caughtUp).put("tailReady", tailReady)
                 .put("adaptive", adaptive.json()).put("legacy", legacy.json())
-                .put("comparison", comparison.json()).put("news", news.json());
+                .put("comparison", comparison.json()).put("news", news.json()).put("quality", quality.json());
         }
 
         static WalkForward read(JSONObject data) throws JSONException {
@@ -262,6 +300,7 @@ final class HistoricalTraining {
             state.legacy = LearningModel.read(data.getJSONObject("legacy"));
             state.comparison.read(data.optJSONObject("comparison"));
             state.news.read(data.optJSONObject("news"));
+            state.quality.read(data.optJSONObject("quality"));
             state.oldest = data.getLong("oldest");
             state.cursor = data.getLong("cursor");
             state.learnedThrough = data.getLong("learnedThrough");

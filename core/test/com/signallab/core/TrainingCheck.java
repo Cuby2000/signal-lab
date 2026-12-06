@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import org.json.JSONObject;
@@ -29,6 +30,9 @@ public final class TrainingCheck {
         dailyAndMinuteModelsUseDifferentCandles();
         interruptedMarketSaveKeepsEarlierCheckpoints();
         backupsRoundTripAcrossFormats();
+        signalCalibrationUsesLaterOutcomes();
+        crossMarketInputIsLagged();
+        paperTradingUsesFutureObservedFills();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -49,11 +53,17 @@ public final class TrainingCheck {
         JSONObject old = adaptive.json();
         old.remove("regimeLosses");
         old.remove("regimeCounts");
+        old.remove("trend");
+        old.remove("reversal");
+        old.remove("cross");
+        while (old.getJSONArray("losses").length() > 4) {
+            old.getJSONArray("losses").remove(old.getJSONArray("losses").length() - 1);
+        }
         for (String key : new String[]{"slow", "fast"}) {
-            old.getJSONObject(key).getJSONArray("weights").remove(11);
-            old.getJSONObject(key).getJSONArray("weights").remove(10);
-            old.getJSONObject(key).getJSONArray("squares").remove(11);
-            old.getJSONObject(key).getJSONArray("squares").remove(10);
+            for (String vector : new String[]{"weights", "squares"}) {
+                org.json.JSONArray values = old.getJSONObject(key).getJSONArray(vector);
+                while (values.length() > 10) values.remove(values.length() - 1);
+            }
         }
         restored = new AdaptiveModel();
         restored.read(old);
@@ -309,6 +319,62 @@ public final class TrainingCheck {
             @Override public String read() { return value; }
             @Override public void write(String saved) { value = saved; }
         };
+    }
+
+    private static void signalCalibrationUsesLaterOutcomes() throws Exception {
+        ForecastQuality qualified = new ForecastQuality();
+        ForecastQuality rejected = new ForecastQuality();
+        for (int i = 1; i <= 60; i++) {
+            qualified.add(i, i + 1, 0.59, 100, 100, i % 5 == 0 ? 98 : 102, 97, 103);
+            rejected.add(i, i + 1, 0.59, 100, 100, i <= 40 ? 102 : 98, 97, 103);
+        }
+        assert qualified.threshold() <= 0.59;
+        assert rejected.threshold() == 1;
+        assert qualified.interval(100)[0] < 100 && qualified.interval(100)[1] > 100;
+        assert qualified.view().getDouble("coverage") == 1;
+        qualified.add(59, 61, 0.99, 100, 100, 88, 97, 103);
+        assert qualified.count() == 60;
+    }
+
+    private static void crossMarketInputIsLagged() {
+        List<Bar> leader = candles(40);
+        long cutoff = leader.get(38).at;
+        double before = ReplaySeries.leaderSignal(leader, cutoff, Market.HOUR);
+        Bar current = leader.get(38);
+        leader.set(38, new Bar(current.at, 99, 1_500, 95, 999, 1_000));
+        assert before != 0 && before == ReplaySeries.leaderSignal(leader, cutoff, Market.HOUR);
+        assert ReplaySeries.leaderSignal(leader, cutoff + 6 * Market.HOUR, Market.HOUR) == 0;
+    }
+
+    private static void paperTradingUsesFutureObservedFills() throws Exception {
+        long start = 50 * Market.DAY;
+        long issued = start + 5_000;
+        long target = start + Market.HOUR;
+        EnumMap<Market, InstrumentState> live = new EnumMap<>(Market.class);
+        InstrumentState btc = new InstrumentState(Market.BTC);
+        live.put(Market.BTC, btc);
+        Forecast setup = new Forecast(new Bar(start, 100, 101, 99, 100, 1), issued, target,
+            new double[LearningModel.FEATURE_COUNT], 0, new LearningModel(), Horizon.ONE_HOUR);
+        JSONObject frozen = setup.json().put("probability", 0.68).put("gate", 0.56).put("signal", "up").put("estimate", 108);
+        btc.horizons.get(Horizon.ONE_HOUR).forecasts.add(Forecast.read(frozen));
+        PaperPortfolio paper = new PaperPortfolio(start);
+        btc.quote = MarketFeeds.quote(100, null, issued, true, true, "", "Coinbase Exchange");
+        paper.advance(live, issued + 500);
+        assert paper.view().getInt("orders") == 0;
+        btc.quote = MarketFeeds.quote(101, null, issued + 1_000, true, true, "", "Coinbase Exchange");
+        paper.advance(live, issued + 1_500);
+        assert paper.view().getInt("orders") == 1;
+        JSONObject position = paper.view().getJSONArray("open").getJSONObject(0);
+        assert position.getLong("at") > issued && position.getDouble("entry") > 101;
+        paper = PaperPortfolio.read(paper.json());
+        paper.setEnabled(false, issued + 2_000);
+        btc.bars.add(new Bar(target, 105, 113, 104, 110, 100));
+        paper.advance(live, target + 2_000);
+        paper.advance(live, target + 4_000);
+        JSONObject closed = paper.view();
+        assert closed.getInt("orders") == 1 && closed.getInt("trades") == 1;
+        assert closed.getDouble("equity") > 100 && closed.getDouble("paid") > 0;
+        assert closed.getJSONArray("recent").getJSONObject(0).getLong("closed") == target;
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

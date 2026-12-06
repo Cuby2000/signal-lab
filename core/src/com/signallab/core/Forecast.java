@@ -9,6 +9,9 @@ import org.json.JSONObject;
 final class Forecast {
     final long reference, issued, target;
     final double price, probability, estimate, priceOnly, withNews;
+    final double lower, upper, gate;
+    final String signal;
+    final boolean marketSpike;
     final double[] features, drivers;
     final int headlines;
     private final Evidence evidence;
@@ -21,17 +24,26 @@ final class Forecast {
 
     Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
              AdaptiveModel adaptive, ForecastComparison.Preference preference) {
-        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference));
+        this(bar, issued, target, features, headlines, model, horizon, adaptive, preference, null, null);
     }
 
-    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence) {
+    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
+             AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical) {
+        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference), live, historical);
+    }
+
+    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence,
+                     ForecastQuality live, ForecastQuality historical) {
         this(bar.at, issued, target, bar.close, evidence.calibrated(),
             model.estimateClose(bar.close, evidence.calibrated()), features,
-            model.contributions(features, evidence.newsInfluence), headlines, evidence);
+            model.contributions(features, evidence.newsInfluence), headlines, evidence,
+            live == null ? 1 : (live.count() >= 42 || historical == null ? live.threshold() : historical.threshold()),
+            interval(model.estimateClose(bar.close, evidence.calibrated()), live, historical), null);
     }
 
     private Forecast(long reference, long issued, long target, double price, double probability, double estimate,
-                     double[] features, double[] drivers, int headlines, Evidence evidence) {
+                     double[] features, double[] drivers, int headlines, Evidence evidence, double gate,
+                     double[] interval, String savedSignal) {
         this.reference = reference;
         this.issued = issued;
         this.target = target;
@@ -42,8 +54,20 @@ final class Forecast {
         this.drivers = drivers;
         this.headlines = headlines;
         this.evidence = evidence;
+        this.gate = gate;
+        this.lower = interval == null ? Double.NaN : interval[0];
+        this.upper = interval == null ? Double.NaN : interval[1];
+        marketSpike = features.length > LearningModel.RELATIVE_VOLUME && features[LearningModel.VOLATILITY] > 0.52
+            && features[LearningModel.RELATIVE_VOLUME] > 0.62 && Math.abs(features[1]) > 0.70;
+        signal = savedSignal != null ? savedSignal : marketSpike || ForecastQuality.confidence(probability) < gate ?
+            "neutral" : probability > 0.5 ? "up" : "down";
         priceOnly = evidence == null ? Double.NaN : evidence.priceOnly;
         withNews = evidence == null ? Double.NaN : evidence.withNews;
+    }
+
+    private static double[] interval(double estimate, ForecastQuality live, ForecastQuality historical) {
+        double[] verified = live == null ? null : live.interval(estimate);
+        return verified != null || historical == null ? verified : historical.interval(estimate);
     }
 
     void settle(double close, LearningModel model) {
@@ -79,6 +103,10 @@ final class Forecast {
         return new JSONObject().put("reference", reference).put("issued", issued).put("target", target)
             .put("price", price).put("probability", probability).put("status", status)
             .put("estimate", Double.isFinite(estimate) ? estimate : JSONObject.NULL)
+            .put("lower", Double.isFinite(lower) ? lower : JSONObject.NULL)
+            .put("upper", Double.isFinite(upper) ? upper : JSONObject.NULL)
+            .put("signal", signal).put("gate", gate < 1 ? gate : JSONObject.NULL).put("marketSpike", marketSpike)
+            .put("leaderSignal", features.length > LearningModel.LEADER ? features[LearningModel.LEADER] : 0)
             .put("actual", actual).put("headlines", headlines)
             .put("regime", AdaptiveModel.regimeLabel(features))
             .put("evidence", evidence == null ? JSONObject.NULL : evidence.json());
@@ -93,7 +121,7 @@ final class Forecast {
         double[] features = LearningModel.vector(data.getJSONArray("features"));
         double[] drivers = LearningModel.vector(data.getJSONArray("drivers"));
         if (!((features.length == LearningModel.EVENT && drivers.length == LearningModel.SIGNALS.length - 1) ||
-            ((features.length == LearningModel.EVENT + 1 || features.length == LearningModel.FEATURE_COUNT)
+            ((features.length == LearningModel.EVENT + 1 || features.length == LearningModel.LEADER || features.length == LearningModel.FEATURE_COUNT)
                 && drivers.length == LearningModel.SIGNALS.length))) {
             throw new JSONException("Unsupported forecast dimensions");
         }
@@ -105,7 +133,9 @@ final class Forecast {
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
             data.optDouble("estimate", Double.NaN), features, drivers,
-            data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")));
+            data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")), data.optDouble("gate", 1),
+            data.isNull("lower") || data.isNull("upper") ? null : new double[] {data.getDouble("lower"), data.getDouble("upper")},
+            data.optString("signal", "neutral"));
         result.status = data.getString("status");
         result.actual = data.optDouble("actual", 0);
         return result;

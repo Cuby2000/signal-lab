@@ -4,13 +4,19 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class AdaptiveModel {
-    private static final double[] PRIOR = {0.32, 0.20, 0.26, 0.22};
+    static final String[] MODEL_LABELS = {"Slow model", "Fast model", "Recent up rate", "Even odds",
+        "Trend model", "Range-reversal model", "Cross-market model"};
+    private static final double[] PRIOR = {0.19, 0.14, 0.16, 0.14, 0.13, 0.12, 0.12};
     private final Expert slow = new Expert(0.045, 0.997);
     private final Expert fast = new Expert(0.085, 0.96);
-    private final double[] losses = {0.25, 0.25, 0.25, 0.25};
-    private final double[][] regimeLosses = new double[9][4];
+    private final Expert trend = new Expert(0.060, 0.98, new int[] {0, 1, 2, 3, 6, 9});
+    private final Expert reversal = new Expert(0.055, 0.97, new int[] {0, 4, 5, 7, 8, 10, 11});
+    private final Expert cross = new Expert(0.055, 0.985, new int[] {0, 1, 2, 10, 12});
+    private final double[] losses = new double[PRIOR.length];
+    private final double[][] regimeLosses = new double[9][PRIOR.length];
     private final double[] regimeCounts = new double[9];
     AdaptiveModel() {
+        java.util.Arrays.fill(losses, 0.25);
         for (double[] row : regimeLosses) java.util.Arrays.fill(row, 0.25);
     }
     static int regime(double[] x) {
@@ -36,7 +42,8 @@ final class AdaptiveModel {
             momentum * Math.abs(trend), range * Math.abs(pressure),
             pressure * Math.abs(momentum), trend * Math.abs(strength),
             inputs.length > LearningModel.VOLATILITY ? inputs[LearningModel.VOLATILITY] : 0,
-            inputs.length > LearningModel.RELATIVE_VOLUME ? inputs[LearningModel.RELATIVE_VOLUME] : 0};
+            inputs.length > LearningModel.RELATIVE_VOLUME ? inputs[LearningModel.RELATIVE_VOLUME] : 0,
+            inputs.length > LearningModel.LEADER ? inputs[LearningModel.LEADER] : 0};
     }
 
     double baseRate() {
@@ -45,12 +52,14 @@ final class AdaptiveModel {
 
     Guess guess(double[] inputs) {
         double[] x = expand(inputs);
-        double[] probabilities = {slow.predict(x), fast.predict(x), baseRate(), 0.5};
+        double[] probabilities = {slow.predict(x), fast.predict(x), baseRate(), 0.5,
+            trend.predict(x), reversal.predict(x), cross.predict(x)};
         double[] shares = new double[probabilities.length];
         int regime = regime(inputs);
         double local = regimeCounts[regime] / (regimeCounts[regime] + 24);
         double weighted = 0, total = 0;
         for (int i = 0; i < probabilities.length; i++) {
+            if (i == 6 && x[12] == 0) continue;
             double loss = (1 - local) * losses[i] + local * regimeLosses[regime][i];
             double weight = PRIOR[i] * Math.exp(-24 * (loss - 0.25));
             shares[i] = weight;
@@ -63,6 +72,7 @@ final class AdaptiveModel {
 
     void score(Guess guess, boolean up) {
         for (int i = 0; i < losses.length; i++) {
+            if (guess.shares[i] == 0) continue;
             double error = guess.parts[i] - (up ? 1 : 0);
             losses[i] += 0.035 * (error * error - losses[i]);
             double[] local = regimeLosses[guess.regime];
@@ -75,6 +85,9 @@ final class AdaptiveModel {
         double[] x = expand(inputs);
         slow.learn(x, up, importance);
         fast.learn(x, up, importance);
+        trend.learn(x, up, importance);
+        reversal.learn(x, up, importance);
+        if (x[12] != 0) cross.learn(x, up, importance);
         double memory = Math.pow(0.975, importance);
         ups = memory * ups + (up ? importance : 0);
         moves = memory * moves + importance;
@@ -86,12 +99,18 @@ final class AdaptiveModel {
         for (double[] row : regimeLosses) regimes.put(LearningModel.vector(row));
         return new JSONObject().put("regimeLosses", regimes).put("regimeCounts", LearningModel.vector(regimeCounts))
             .put("slow", slow.json()).put("fast", fast.json())
+            .put("trend", trend.json()).put("reversal", reversal.json()).put("cross", cross.json())
             .put("losses", LearningModel.vector(losses)).put("ups", ups).put("moves", moves).put("lessons", lessons);
     }
 
     void read(JSONObject data) throws JSONException {
         slow.read(data.getJSONObject("slow"));
         fast.read(data.getJSONObject("fast"));
+        if (data.has("cross")) {
+            trend.read(data.getJSONObject("trend"));
+            reversal.read(data.getJSONObject("reversal"));
+            cross.read(data.getJSONObject("cross"));
+        }
         readVector(data, "losses", losses);
         ups = data.getDouble("ups");
         moves = data.getDouble("moves");
@@ -102,7 +121,7 @@ final class AdaptiveModel {
             if (rows.length() != regimeLosses.length) throw new JSONException("Unsupported regimes");
             for (int i = 0; i < rows.length(); i++) {
                 double[] row = LearningModel.vector(rows.getJSONArray(i));
-                if (row.length != 4) throw new JSONException("Unsupported regime dimensions");
+                if (row.length != 4 && row.length != PRIOR.length) throw new JSONException("Unsupported regime dimensions");
                 System.arraycopy(row, 0, regimeLosses[i], 0, row.length);
             }
         }
@@ -110,7 +129,9 @@ final class AdaptiveModel {
 
     private static void readVector(JSONObject data, String key, double[] target) throws JSONException {
         double[] values = LearningModel.vector(data.getJSONArray(key));
-        if (values.length != target.length) throw new JSONException("Unsupported adaptive model dimensions");
+        if (values.length != target.length && !(key.equals("losses") && values.length == 4)) {
+            throw new JSONException("Unsupported adaptive model dimensions");
+        }
         System.arraycopy(values, 0, target, 0, values.length);
     }
 
@@ -130,17 +151,25 @@ final class AdaptiveModel {
 
     private static final class Expert {
         private final double rate, memory;
-        private final double[] weights = new double[12];
-        private final double[] squares = new double[weights.length];
+        private final int[] indices;
+        private final double[] weights;
+        private final double[] squares;
 
         Expert(double rate, double memory) {
+            this(rate, memory, null);
+        }
+
+        Expert(double rate, double memory, int[] indices) {
             this.rate = rate;
             this.memory = memory;
+            this.indices = indices;
+            this.weights = new double[indices == null ? 13 : indices.length];
+            this.squares = new double[weights.length];
         }
 
         double predict(double[] x) {
             double logit = 0;
-            for (int i = 0; i < weights.length; i++) logit += weights[i] * x[i];
+            for (int i = 0; i < weights.length; i++) logit += weights[i] * x[indices == null ? i : indices[i]];
             return 1 / (1 + Math.exp(-logit));
         }
 
@@ -148,7 +177,7 @@ final class AdaptiveModel {
             double residual = (up ? 1 : 0) - predict(x);
             double decay = Math.pow(memory, importance);
             for (int i = 0; i < weights.length; i++) {
-                double gradient = residual * x[i] - 0.04 * weights[i];
+                double gradient = residual * x[indices == null ? i : indices[i]] - 0.04 * weights[i];
                 squares[i] = decay * squares[i] + importance * gradient * gradient;
                 weights[i] += importance * rate * gradient / Math.sqrt(0.5 + squares[i]);
             }
@@ -161,7 +190,9 @@ final class AdaptiveModel {
 
         private static void readExpert(JSONObject data, String key, double[] target) throws JSONException {
             double[] old = LearningModel.vector(data.getJSONArray(key));
-            if (old.length != 10 && old.length != target.length) throw new JSONException("Unsupported expert dimensions");
+            if (old.length != target.length && !(target.length == 13 && (old.length == 10 || old.length == 12))) {
+                throw new JSONException("Unsupported expert dimensions");
+            }
             System.arraycopy(old, 0, target, 0, old.length);
         }
 

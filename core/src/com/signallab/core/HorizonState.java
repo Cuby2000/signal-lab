@@ -12,6 +12,7 @@ final class HorizonState {
     final List<Forecast> forecasts = new ArrayList<>();
     HistoricalTraining training = new HistoricalTraining();
     ForecastComparison liveComparison = new ForecastComparison();
+    ForecastQuality liveQuality = new ForecastQuality();
     LearningModel model;
 
     HorizonState(Horizon horizon) {
@@ -23,6 +24,7 @@ final class HorizonState {
         copy.forecasts.addAll(forecasts);
         copy.model = model;
         copy.liveComparison = liveComparison;
+        copy.liveQuality = liveQuality;
         copy.training = updated;
         return copy;
     }
@@ -40,7 +42,7 @@ final class HorizonState {
         if (target - now < (horizon.minute ? 8_000 : 5 * Market.MINUTE)) return;
         if (model.moveSamples == 0) model.seedMoves(horizon, bars, bars.size() - 1);
         forecasts.add(new Forecast(reference, now, target, inputs, headlines, model, horizon,
-            training.model(), training.preference(liveComparison)));
+            training.model(), training.preference(liveComparison), liveQuality, training.quality()));
         while (forecasts.size() > 240 && !forecasts.get(0).status.equals("pending")) forecasts.remove(0);
     }
 
@@ -49,6 +51,8 @@ final class HorizonState {
             if (!forecast.status.equals("pending") || forecast.target > now) continue;
             Bar actual = at(bars, forecast.target);
             if (actual != null) {
+                liveQuality.add(forecast.reference, forecast.target, forecast.probability, forecast.estimate, forecast.price,
+                    actual.close, forecast.lower, forecast.upper);
                 forecast.settle(actual.close, model);
                 forecast.compare(liveComparison);
             } else if (now - forecast.target > (horizon.minute ? 3 * Market.HOUR : horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
@@ -89,6 +93,7 @@ final class HorizonState {
             .put("replayNewsScore", training.newsComparison())
             .put("adaptive", new JSONObject().put("history", training.comparison())
                 .put("live", liveComparison.view()).put("influence", preference.weight).put("method", preference.method.name()))
+            .put("quality", training.qualityView().put("live", liveQuality.view()))
             .put("training", training.view());
     }
 
@@ -97,6 +102,7 @@ final class HorizonState {
         for (Forecast forecast : forecasts) history.put(forecast.json());
         return data.put("forecasts", history).put("training", training.json())
             .put("adaptiveLive", liveComparison.json())
+            .put("liveQuality", liveQuality.json())
             .put("model", model == null ? null : model.json());
     }
 
@@ -105,6 +111,7 @@ final class HorizonState {
         for (int i = 0; i < history.length(); i++) forecasts.add(Forecast.read(history.getJSONObject(i)));
         training.read(data.optJSONObject("training"));
         liveComparison.read(data.optJSONObject("adaptiveLive"));
+        liveQuality.read(data.optJSONObject("liveQuality"));
         JSONObject savedModel = data.optJSONObject("model");
         if (savedModel != null) model = LearningModel.read(savedModel);
         if (model == null && !forecasts.isEmpty()) throw new JSONException("Missing model for forecast horizon");

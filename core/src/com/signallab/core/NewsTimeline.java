@@ -4,10 +4,12 @@ import com.signallab.core.Market.Bar;
 import com.signallab.core.Market.Headline;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -32,19 +34,27 @@ final class NewsTimeline {
 
     List<Headline> capture(List<Headline> incoming, long now) {
         Map<String, Headline> archive = new LinkedHashMap<>();
+        Map<Headline, Set<String>> recentStories = new LinkedHashMap<>();
         for (Headline item : records) {
             if (now - item.observed <= 125 * Market.DAY) archive.put(key(item.title), item);
+            if (now - item.observed <= 2 * Market.DAY) recentStories.put(item, words(item.title));
         }
         List<Headline> visible = new ArrayList<>();
+        Set<String> shownTitles = new HashSet<>();
         for (Headline item : incoming) {
             String key = key(item.title);
             Headline original = archive.get(key);
             if (original == null) {
+                Set<String> tokens = words(item.title);
+                if (tokens.size() >= 6 && repeats(item, tokens, recentStories)) continue;
                 long observed = item.observed > 0 ? item.observed : now;
                 original = new Headline(item.title, item.source, "", item.at, observed, item.score);
                 archive.put(key, original);
+                recentStories.put(original, tokens);
             }
-            visible.add(new Headline(original.title, original.source, item.url, original.at, original.observed, original.score));
+            if (shownTitles.add(key)) {
+                visible.add(new Headline(original.title, original.source, item.url, original.at, original.observed, original.score));
+            }
         }
         records.clear();
         records.addAll(archive.values());
@@ -65,6 +75,28 @@ final class NewsTimeline {
         return shown;
     }
 
+    private static Set<String> words(String title) {
+        Set<String> result = new HashSet<>();
+        for (String word : title.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
+            if (word.length() >= 3) result.add(word);
+        }
+        return result;
+    }
+
+    private static boolean repeats(Headline candidate, Set<String> tokens, Map<Headline, Set<String>> recent) {
+        for (Map.Entry<Headline, Set<String>> entry : recent.entrySet()) {
+            Headline existing = entry.getKey();
+            if (Math.abs(candidate.at - existing.at) > Market.DAY || candidate.score * existing.score < 0 ||
+                NewsFeeds.primarySource(candidate.source) && !NewsFeeds.primarySource(existing.source)) continue;
+            Set<String> words = entry.getValue();
+            if (Math.abs(tokens.size() - words.size()) > 3) continue;
+            int shared = 0;
+            for (String token : tokens) if (words.contains(token)) shared++;
+            if (shared >= 6 && ((double) shared / (tokens.size() + words.size() - shared)) >= 0.78) return true;
+        }
+        return false;
+    }
+
     Signal knownAt(Horizon horizon, long time) {
         double scale = horizon.daily ? Market.DAY * Math.max(2, horizon.bars * 0.4) :
             horizon.minute ? Market.MINUTE * Math.max(10, horizon.bars * 2)
@@ -79,8 +111,7 @@ final class NewsTimeline {
             if (time - item.observed > 4 * scale) break;
             long age = time - item.at;
             if (age < 0 || age > 4 * scale) continue;
-            double weight = Math.exp(-age / scale);
-            if (item.source.equals("Federal Reserve")) weight *= 0.7;
+            double weight = Math.exp(-age / scale) * (NewsFeeds.primarySource(item.source) ? 1.0 : 0.70);
             if (NewsFeeds.macroRelease(item.source, item.title)) events += weight;
             weightedScore += weight * item.score;
             totalWeight += weight;

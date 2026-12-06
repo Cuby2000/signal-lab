@@ -24,7 +24,12 @@ public final class Preview {
     private final AtomicBoolean liveOpened = new AtomicBoolean();
 
     private Preview(Path storage) {
-        engine = new ForecastEngine(new MarketFileStore(storage.resolveSibling("market-state"), new ForecastEngine.Store() {
+        engine = new ForecastEngine(new MarketFileStore(storage.resolveSibling("market-state"), fileStore(storage)),
+            fileStore(storage.resolveSibling("paper-state-v1.json")));
+    }
+
+    private static ForecastEngine.Store fileStore(Path storage) {
+        return new ForecastEngine.Store() {
             @Override public String read() throws IOException {
                 if (!Files.isRegularFile(storage)) return null;
                 return new String(Files.readAllBytes(storage), StandardCharsets.UTF_8);
@@ -40,7 +45,7 @@ public final class Preview {
                     Files.deleteIfExists(temp);
                 }
             }
-        }));
+        };
     }
 
     public static void main(String[] args) throws IOException {
@@ -95,6 +100,17 @@ public final class Preview {
                 liveOpened.set(true);
                 engine.refreshNews(true);
                 json(exchange, engine.snapshot(false, focus));
+            } else if (path.equals("/api/paper") && method.equals("GET")) {
+                json(exchange, engine.paperStatus(!"live".equals(parameter(query, "mode"))));
+            } else if (path.equals("/api/paper") && method.equals("POST")) {
+                String enabled = parameter(query, "enabled");
+                if (!"application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type")) ||
+                    !"1".equals(enabled) && !"0".equals(enabled)) {
+                    send(exchange, 400, "text/plain", "Invalid paper account request".getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
+                engine.setPaperEnabled("1".equals(enabled));
+                json(exchange, engine.paperStatus(false));
             } else if (path.equals("/api/train") && method.equals("POST")) {
                 engine.trainCached(true, "rebuild=1".equals(exchange.getRequestURI().getQuery()));
                 json(exchange, engine.trainingProgress());

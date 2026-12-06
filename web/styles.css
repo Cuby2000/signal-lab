@@ -552,7 +552,7 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
   .sidebar .brand, .sidebar-bottom { display: none; }
   .navigation {
     position: fixed; inset: auto 0 0; z-index: 10; padding: 6px 10px max(6px, env(safe-area-inset-bottom));
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; border-top: 1px solid #e9e8f0;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; border-top: 1px solid #e9e8f0;
     box-shadow: 0 -4px 18px #21244308; background: #fdfdff;
   }
   .navigation a { flex-direction: column; gap: 3px; padding: 5px 2px; min-height: 49px; justify-content: center; font-size: 10px; }
@@ -633,4 +633,53 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+
+.model-tabs { width: fit-content; margin-bottom: 14px; }
+.model-tabs button { min-height: 36px; padding-inline: 13px; }
+.chart-interval { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: #574383; margin: 8px 0; }
+.chart-interval .icon { font-size: 15px; }
+.chart-interval span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.trial-picker { display: flex; align-items: center; gap: 8px; margin: 7px 0; font-size: 11px; color: var(--muted); }
+.trial-picker select { min-width: 0; max-width: 100%; }
+#replay-trial { padding: 12px; border-color: #ded3ff; background: #f8f5ff; }
+#replay-trial + .batch-plot-head { margin-top: 17px; padding-top: 10px; border-top: 1px solid #ebe7f4; }
+.paper-equity { overflow: hidden; }
+.paper-hero { display: flex; justify-content: space-between; gap: 16px; padding: 25px 25px 22px; color: #fff;
+  background: radial-gradient(ellipse at right top, #52488c 0%, transparent 65%), linear-gradient(108deg, #212344, #322653); }
+.paper-hero p { color: #e1d9fa; font-size: 12px; font-weight: 750; }
+.paper-hero h2 { font-size: clamp(32px, 6vw, 53px); line-height: 1.12; font-variant-numeric: tabular-nums; margin: 5px 0; letter-spacing: -.045em; }
+.paper-hero .paper-return { font-size: 11px; line-height: 1.4; color: #eee7fd; }
+.paper-status { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 10px; text-align: right; }
+.paper-status span { color: #e5dafa; font-size: 10px; font-weight: 750; }
+.paper-status .primary-button { white-space: nowrap; }
+.paper-chart-card { padding: 16px 22px 13px; }
+.paper-chart-card h3 { font-size: 15px; }
+.paper-chart-card p, .validation-panel .toolbar p { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.paper-chart, .calibration-chart { height: 245px; width: 100%; display: block; }
+.paper-legend { display: flex; flex-wrap: wrap; gap: 9px 16px; color: var(--muted); font-size: 10px; margin: 6px 0; }
+.paper-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.paper-legend span::before { content: ""; width: 14px; height: 0; border-top: 2px solid #5e46d0; }
+.paper-legend span:nth-child(2)::before { border-top: 2px dashed #aa7426; }
+.paper-legend span:nth-child(3)::before { border-top: 2px dashed #99a1b3; }
+.paper-summary { margin-top: 14px; }
+.paper-activity { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; margin-block: 12px; }
+.paper-activity .large-panel { margin: 0; }
+.paper-activity .toolbar small { font-size: 11px; color: var(--muted); }
+.paper-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; padding: 9px 0; border-top: 1px solid #eeeaf6; font-size: 11px; }
+.paper-row strong, .paper-row small { display: block; }
+.paper-row small, .paper-empty, .paper-rules details p { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.paper-checks { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 10px; }
+.paper-checks span { background: #f2effb; border-radius: 7px; padding: 6px 8px; font-size: 10px; color: #514c6e; }
+.paper-rules summary { font-size: 11px; font-weight: 750; cursor: pointer; }
+.paper-rules details p { margin-top: 6px; }
+.validation-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.validation-cards div { background: #f6f2ff; border-radius: 8px; padding: 9px; }
+.validation-cards small, .validation-cards span { font-size: 10px; color: var(--muted); }
+.validation-cards strong { display: block; margin: 4px 0; font-size: 15px; }
+
+@media (max-width: 680px) {
+  .paper-chart-card, .paper-hero { padding-inline: 13px; }
+  .paper-chart, .calibration-chart { height: 193px; }
+  .paper-activity { grid-template-columns: 1fr; }
 }

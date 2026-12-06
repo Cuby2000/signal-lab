@@ -337,6 +337,35 @@ public final class MainActivity extends Activity {
             }
         }
 
+        @JavascriptInterface public String paperStatus(boolean demo) {
+            try {
+                return AndroidRuntime.engine(MainActivity.this).paperStatus(demo);
+            } catch (JSONException error) {
+                throw new IllegalStateException("Could not read paper account", error);
+            }
+        }
+
+        @JavascriptInterface public boolean setPaperEnabled(boolean enabled) {
+            try {
+                AndroidRuntime.engine(MainActivity.this).setPaperEnabled(enabled);
+                return true;
+            } catch (IOException | JSONException error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface public boolean signalAlerts() {
+            return AndroidRuntime.signalAlerts(MainActivity.this);
+        }
+
+        @JavascriptInterface public void setSignalAlerts(boolean enabled) {
+            AndroidRuntime.setSignalAlerts(MainActivity.this, enabled);
+            if (enabled && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread(() -> requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, TRAINING_NOTIFICATIONS));
+            }
+        }
+
         @JavascriptInterface public void learningBackup(boolean export) {
             runOnUiThread(() -> pickLearningFile(export ? EXPORT_LEARNING : RESTORE_LEARNING));
         }

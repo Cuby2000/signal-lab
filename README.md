@@ -34,12 +34,21 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - **Model → Download data** exports candles as JSON, and **Import data** merges candles by market and close time. Market refreshes can backfill up to 10,080 minute candles, 18,000 hourly candles, and 2,190 daily candles per crypto market, plus 2,500 daily stock closes. Coverage builds over successive checks and depends on the provider. Deep downloads use unmetered connections by default.
 - The training JSON format is `{"format":"signal-lab-training","version":1,"markets":{"BTC":[[closeTimeMs,open,high,low,close,volume]]}}`. The optional `minuteMarkets` and `dailyMarkets` fields use the same row format with minute or UTC daily close timestamps for the supported cryptocurrencies.
 
-## Forecast reliability upgrade
+## Signal Lab 1.8 reliability upgrade
 
 - The adaptive ensemble now uses nine trend/relative-volatility regimes and gradually blends regime-specific historical errors into global weights. Recent volatility and relative volume enter the adaptive learners; older model weights are padded on restore.
 - Rebuilt models remain separate from the incumbent until at least 36 paired, nonoverlapping forward checks beyond the incumbent's training cutoff show a Brier improvement of at least 0.002. These are sequential predict-before-learn checks, not a permanently held-out dataset. Normal incremental learning is unchanged.
 - Coinbase bid/ask spread and 24-hour volume are captured. Kraken supplies an independently captured best bid/ask midpoint and best-level volume imbalance, with a two-minute cache. Missing or stale secondary data does not replace Coinbase candles or create synthetic history. The chart shows spread, divergence, and imbalance as diagnostics, not trained predictors.
 - Completed Coinbase candles must align with their interval and have valid OHLC bounds. Hourly backfill now attempts even a single missing interval.
+
+## Signal Lab 1.9
+
+- **Paper** starts with $100 in virtual cash. It opens a position when a qualified forecast has enough estimated edge to cover costs and a fresh price arrives after issuance. Crypto and stock commissions, bid/ask spread, and slippage affect the virtual fills. Shorts use full collateral. Each position uses at most 18% of equity, with at most five positions and one per market. The chart compares the account with starting cash and a Bitcoin reference. The ledger is saved across sessions and updates.
+- **Settings → Keep training** runs the paper account and forecast training with the phone screen off when Android permits the foreground service. The existing scheduled fallback checks both when Android grants background execution. The paper account waits when fresh prices are unavailable. [Android foreground-service limits](https://developer.android.com/develop/background-work/services/fgs/timeout)
+- The adaptive ensemble includes trend, range reversal, and cross-market specialists. Their weights respond to recent matched outcomes and the current regime. Altcoins use strictly earlier Bitcoin closes, technology and other U.S. markets use strictly earlier QQQ closes, and BTC and QQQ use ETH and SPY as their comparison feeds. The cross-market specialist drops out when a recent matching source window is missing.
+- Directional calls need a qualifying threshold chosen on earlier calls and checked on a later block. A price-and-volume anomaly can also trigger an abstention. The shaded 80% estimate uses quantiles of prior forecast errors. **Model → Validation** shows realized coverage, reliability by probability, recent Brier error, and a frozen test whose later outcomes never update its test model.
+- **Model → Live training** lets you follow the latest trial or inspect a completed one. The trial shows specialist votes and weights, the observed result, and the probability after the model learned from that example. Optional **Forecast notifications** appear for qualified signals of 60% confidence or higher, at most once per hour.
+- Updates to the regular Android package retain saved data. The separately installed **1.8 Preview** uses another package ID. Transfer its learning through **Settings → Learning backup** before restoring it in 1.9.
 
 ## Build locally
 

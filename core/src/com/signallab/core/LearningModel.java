@@ -16,7 +16,8 @@ final class LearningModel {
     static final int EVENT = 7;
     static final int VOLATILITY = 8;
     static final int RELATIVE_VOLUME = 9;
-    static final int FEATURE_COUNT = 10;
+    static final int LEADER = 10;
+    static final int FEATURE_COUNT = 11;
     final double[] weights = new double[SIGNALS.length + 1];
     final double[] squaredGradient = new double[weights.length];
     final Score validation = new Score();
@@ -128,7 +129,7 @@ final class LearningModel {
         return new double[] { 1, Math.tanh(momentum), Math.tanh(trend), strength,
             Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal, 0,
             Math.tanh(Math.log(Math.max(1e-10, Math.sqrt(recentVariance / 5)) / vol)),
-            volume > 0 ? Math.tanh(Math.log(Math.max(1e-8, current.volume / (volume / 19)))) : 0 };
+            volume > 0 ? Math.tanh(Math.log(Math.max(1e-8, current.volume / (volume / 19)))) : 0, 0 };
     }
 
     private double priceLogit(double[] features) {

@@ -38,6 +38,10 @@ final class InstrumentState {
     }
 
     void apply(Readings input, long now) {
+        apply(input, now, null);
+    }
+
+    void apply(Readings input, long now, InstrumentState leader) {
         checkedAt = input.obtainedAt;
         issues = input.issues;
         if (input.quote != null && (quote == null || input.quote.optLong("time") >= quote.optLong("time"))) {
@@ -66,9 +70,9 @@ final class InstrumentState {
                 }
                 state.settle(bars, now);
             }
-            issue(now);
+            issue(now, leader);
         }
-        if (input.daily != null) applyDaily(input.daily, now);
+        if (input.daily != null) applyDaily(input.daily, now, leader);
     }
 
     void applyNews(List<Headline> headlines, long now) {
@@ -118,6 +122,10 @@ final class InstrumentState {
     }
 
     InstrumentState withMinuteCandles(List<Bar> candles, long now) throws JSONException {
+        return withMinuteCandles(candles, now, null);
+    }
+
+    InstrumentState withMinuteCandles(List<Bar> candles, long now, InstrumentState leader) throws JSONException {
         InstrumentState updated = copy();
         updated.minuteUnavailable = candles == null;
         if (candles == null) return updated;
@@ -129,7 +137,8 @@ final class InstrumentState {
             updated.minuteArchive = TrainingArchive.merge(Market.MINUTE_HISTORY, minuteArchive, Collections.emptyList(), merged);
         }
         boolean repaired = filledGap(minuteTrainingBars(), updated.minuteTrainingBars());
-        ReplaySeries series = new ReplaySeries(true, true, merged, timeline);
+        ReplaySeries series = new ReplaySeries(Market.MINUTE, merged, timeline,
+            leader == null ? Collections.emptyList() : leader.minuteBars);
         for (HorizonState state : horizons.values()) {
             if (!state.horizon.minute) continue;
             HorizonState fresh = new HorizonState(state.horizon);
@@ -143,13 +152,14 @@ final class InstrumentState {
         return updated;
     }
 
-    private void applyDaily(List<Bar> candles, long now) {
+    private void applyDaily(List<Bar> candles, long now, InstrumentState leader) {
         List<Bar> previous = dailyTrainingBars();
         dailyBars = TrainingArchive.merge(Market.DAILY_HISTORY, dailyBars, candles, Collections.emptyList());
         if (!dailyArchive.isEmpty()) dailyArchive = TrainingArchive.merge(Market.DAILY_HISTORY,
             dailyArchive, Collections.emptyList(), dailyBars);
         boolean repaired = filledGap(previous, dailyTrainingBars());
-        ReplaySeries series = new ReplaySeries(Market.DAY, dailyBars, timeline);
+        ReplaySeries series = new ReplaySeries(Market.DAY, dailyBars, timeline,
+            leader == null ? Collections.emptyList() : leader.dailyBars);
         for (HorizonState state : horizons.values()) {
             if (!state.horizon.daily) continue;
             if (repaired) state.training.archiveChanged();
@@ -230,8 +240,14 @@ final class InstrumentState {
     }
 
     void issue(long now) {
+        issue(now, null);
+    }
+
+    private void issue(long now, InstrumentState leader) {
         if (bars.size() <= LearningModel.WARMUP || !historyFresh(now)) return;
         double[] priceInputs = LearningModel.inputs(bars, bars.size() - 1, 0);
+        if (leader != null) priceInputs[LearningModel.LEADER] = ReplaySeries.leaderSignal(leader.bars,
+            bars.get(bars.size() - 1).at, market.crypto() ? Market.HOUR : 0);
         for (HorizonState state : horizons.values()) {
             if (state.horizon.minute || state.horizon.daily) continue;
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, now);

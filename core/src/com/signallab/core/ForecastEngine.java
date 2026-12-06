@@ -47,6 +47,10 @@ public final class ForecastEngine {
     }
 
     private final Store store;
+    private final Store paperStore;
+    private PaperPortfolio paper;
+    private boolean paperDirty;
+    private boolean paperReadable = true;
     private final MarketFeeds feeds = new MarketFeeds();
     private final NewsFeeds newsFeeds = new NewsFeeds();
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
@@ -59,6 +63,7 @@ public final class ForecastEngine {
     private CompletableFuture<Void> newsRefresh;
     private CompletableFuture<Void> minuteRefresh;
     private final EnumMap<Market, Long> minuteAttempts = new EnumMap<>(Market.class);
+    private final EnumMap<Market, Long> paperQuoteAttempts = new EnumMap<>(Market.class);
     private CompletableFuture<Void> training;
     // Progress reads use this separate lock so charts can update during an atomic replay.
     private volatile TrainingProgress progress = new TrainingProgress(0, 0);
@@ -75,7 +80,22 @@ public final class ForecastEngine {
     private String trainingNote = "";
 
     public ForecastEngine(Store store) {
+        this(store, null);
+    }
+
+    public ForecastEngine(Store store, Store paperStore) {
         this.store = store;
+        this.paperStore = paperStore;
+        this.paper = new PaperPortfolio(System.currentTimeMillis());
+        if (paperStore != null) {
+            try {
+                String raw = paperStore.read();
+                if (raw != null && !raw.isEmpty()) paper = PaperPortfolio.read(new JSONObject(raw));
+                else paperDirty = true;
+            } catch (Exception invalid) {
+                paperReadable = false;
+            }
+        }
         for (Market market : Market.values()) live.put(market, new InstrumentState(market));
         try {
             if (store instanceof MarketStore && ((MarketStore) store).hasMarkets()) {
@@ -94,6 +114,55 @@ public final class ForecastEngine {
         } catch (IOException | JSONException error) {
             stateReadable = false;
             notice = "Saved learning could not be read. Restore a compatible backup to resume learning.";
+        }
+    }
+
+    public synchronized String paperStatus(boolean demo) throws JSONException {
+        if (demo) return new PaperPortfolio(System.currentTimeMillis()).view().put("demo", true).toString();
+        return paper.view().put("demo", false).put("readable", paperReadable).put("saving", paperDirty).toString();
+    }
+
+    public synchronized void setPaperEnabled(boolean enabled) throws IOException, JSONException {
+        if (!paperReadable) throw new IOException("Saved paper account is unavailable");
+        paper.setEnabled(enabled, System.currentTimeMillis());
+        paperDirty = true;
+        savePaper();
+    }
+
+    public synchronized JSONObject latestQualifiedSignal(long after) throws JSONException {
+        long now = System.currentTimeMillis();
+        Forecast best = null;
+        Market market = null;
+        Horizon horizon = null;
+        for (InstrumentState instrument : live.values()) {
+            for (HorizonState state : instrument.horizons.values()) {
+                Forecast forecast = state.latest();
+                if (forecast == null || forecast.issued <= after || now - forecast.issued > 20 * Market.MINUTE ||
+                    forecast.target <= now || "neutral".equals(forecast.signal) || ForecastQuality.confidence(forecast.probability) < 0.60) continue;
+                if (best == null || ForecastQuality.confidence(forecast.probability) > ForecastQuality.confidence(best.probability)) {
+                    best = forecast;
+                    market = instrument.market;
+                    horizon = state.horizon;
+                }
+            }
+        }
+        return best == null ? null : new JSONObject().put("market", market.name()).put("horizon", horizon.label)
+            .put("signal", best.signal).put("confidence", ForecastQuality.confidence(best.probability)).put("issued", best.issued);
+    }
+
+    private void savePaper() throws IOException, JSONException {
+        if (paperDirty && paperStore != null) paperStore.write(paper.json().toString());
+        paperDirty = false;
+    }
+
+    private void advancePaper(long now) {
+        if (!paperReadable || !stateReadable) return;
+        try {
+            savePaper();
+            paperDirty = paper.advance(live, now);
+            savePaper();
+        } catch (IOException | JSONException unavailable) {
+            paperDirty = true;
         }
     }
 
@@ -256,6 +325,7 @@ public final class ForecastEngine {
             long now = System.currentTimeMillis();
             for (Market market : Market.values()) {
                 InstrumentState instrument = source.get(market);
+                InstrumentState leader = source.get(leaderFor(market));
                 Map<Long, ReplaySeries> datasets = new HashMap<>();
                 EnumMap<Horizon, HistoricalTraining> updated = new EnumMap<>(Horizon.class);
                 for (HorizonState state : instrument.horizons.values()) {
@@ -264,7 +334,7 @@ public final class ForecastEngine {
                     String status = state.training.status(bars, state.horizon);
                     if (state.training.needed(bars, state.horizon) || (rebuild && bars.size() > LearningModel.WARMUP + state.horizon.bars)) {
                         ReplaySeries series = datasets.computeIfAbsent(state.horizon.step,
-                            step -> new ReplaySeries(step, bars, instrument.timeline));
+                            step -> new ReplaySeries(step, bars, instrument.timeline, leader.trainingBars(state.horizon)));
                         HistoricalTraining copy = state.training.copy();
                         if (rebuild) copy.restart();
                         int windows = 0;
@@ -358,14 +428,32 @@ public final class ForecastEngine {
             long now = System.currentTimeMillis();
             for (Market market : requests.keySet()) {
                 InstrumentState prior = live.get(market);
-                InstrumentState updated = prior.withMinuteCandles(requests.get(market).join(), now);
+                InstrumentState updated = prior.withMinuteCandles(requests.get(market).join(), now, live.get(leaderFor(market)));
                 next.put(market, updated);
                 if (prior.minuteBars != updated.minuteBars) changed.add(market);
             }
             if (!changed.isEmpty()) persist(next, changed);
             live.putAll(next);
+            advancePaper(now);
+            checkPaperQuotes(requests.keySet(), now, revision);
         } catch (IOException | JSONException failure) {
             notice = "The latest minute candles could not be saved.";
+        }
+    }
+
+    private void checkPaperQuotes(Set<Market> markets, long now, long revision) {
+        if (!paperReadable || !paper.active()) return;
+        for (Market market : markets) {
+            InstrumentState instrument = live.get(market);
+            if (now - paperQuoteAttempts.getOrDefault(market, 0L) < 15_000) continue;
+            for (HorizonState state : instrument.horizons.values()) {
+                Forecast forecast = state.latest();
+                if (!state.horizon.minute || forecast == null || "neutral".equals(forecast.signal) ||
+                    forecast.target <= now || now - forecast.issued > 25_000) continue;
+                paperQuoteAttempts.put(market, now);
+                CompletableFuture.runAsync(() -> pollQuote(market, instrument.bars, revision), workers);
+                break;
+            }
         }
     }
 
@@ -480,6 +568,7 @@ public final class ForecastEngine {
                 InstrumentState instrument = live.get(market);
                 if (instrument.quote == null || quote.optLong("time") >= instrument.quote.optLong("time")) {
                     instrument.quote = quote;
+                    advancePaper(System.currentTimeMillis());
                 }
             }
             if (!market.crypto() && quote.optBoolean("open")) {
@@ -497,15 +586,21 @@ public final class ForecastEngine {
         if (stateRevision != revision) return;
         try {
             InstrumentState updated = InstrumentState.read(market, live.get(market).json());
-            updated.apply(data, System.currentTimeMillis());
+            updated.apply(data, System.currentTimeMillis(), live.get(leaderFor(market)));
             EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
             next.put(market, updated);
             persist(next, EnumSet.of(market));
             live.put(market, updated);
+            advancePaper(System.currentTimeMillis());
             notice = "";
         } catch (IOException | JSONException error) {
             notice = "The latest refresh could not be saved. Previous results are still available.";
         }
+    }
+
+    static Market leaderFor(Market market) {
+        if (market.crypto()) return market == Market.BTC ? Market.ETH : Market.BTC;
+        return market == Market.QQQ ? Market.SPY : Market.QQQ;
     }
 
     private void persist(EnumMap<Market, InstrumentState> next, Set<Market> changed) throws IOException, JSONException {
