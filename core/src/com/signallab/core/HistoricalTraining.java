@@ -162,7 +162,7 @@ final class HistoricalTraining {
 
     ForecastComparison.Preference preference(ForecastComparison live) {
         if (published == null) return ForecastComparison.Preference.ORIGINAL;
-        if (live.total >= 12) return live.preference(12, 0.8);
+        if (live.freshChecks() >= MINIMUM_CHECKS) return live.preference(MINIMUM_CHECKS, 0.8);
         return published.comparison.preference(MINIMUM_CHECKS, 0.60);
     }
 
