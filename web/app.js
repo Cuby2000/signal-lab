@@ -27,6 +27,7 @@ const escapeText = (value) => String(value ?? "").replace(/[&<>"']/g, (char) =>
 const icon = (name, cls = "") => `<span class="icon ${cls}" aria-hidden="true">${name}</span>`;
 const money = (price) => Number.isFinite(price) ? usd.format(price) : "—";
 const percent = (value) => `${Math.round(value * 100)}%`;
+const oddsUp = (forecast) => `${(forecast.probability * 100).toFixed(1)}% up`;
 const confidenceValue = (forecast) => Math.max(forecast.probability, 1 - forecast.probability);
 const confidence = (forecast) => percent(confidenceValue(forecast));
 const neutralForecast = (forecast) => !forecast || forecast.signal === "neutral";
@@ -346,7 +347,7 @@ function renderForecast(asset) {
   const targetLine = expired ? `Target close · ${targetTime}` : `Evaluates at ${targetTime}`;
   const pending = forecast.status === "pending";
   const evidence = forecast.evidence;
-  const raw = evidence ? percent(up ? evidence.raw : 1 - evidence.raw) : null;
+  const raw = evidence ? percent(neutral || up ? evidence.raw : 1 - evidence.raw) : null;
   const support = top.find((factor) => (factor.value >= 0) === up);
   const opposition = top.find((factor) => (factor.value >= 0) !== up);
   const blend = evidence?.blendWeight || 0;
@@ -355,7 +356,7 @@ function renderForecast(asset) {
     evidence?.blendMethod === "UP_RATE" ? evidence.baseline : 0.5;
   const reason = forecast.marketSpike ? "Unusual price and volume movement triggered an abstention." : neutral ?
     (Number.isFinite(forecast.gate) ? `Past results require at least ${percent(forecast.gate)} confidence for a directional call.` :
-      "This horizon is still gathering evidence for a reliable directional threshold.") : blend > 0 && method ?
+      "This forecast has no validated threshold for a directional call. See Model → Validation for the evidence.") : blend > 0 && method ?
     `${method} gave ${percent(alternative)} odds of finishing up and supplied ${percent(blend)} of the price signal.` :
     [support, opposition].filter(Boolean).map((factor) =>
     `${escapeText(factor.label)} favored ${factor.value >= 0 ? "upside" : "downside"}.`).join(" ") ||
@@ -365,17 +366,17 @@ function renderForecast(asset) {
     <div class="outlook"><h2>${neutral ? "No clear prediction" : `${direction} bias`}</h2>${icon(neutral ? "remove" : up ? "trending_up" : "trending_down", neutral || up ? "outlook-arrow" : "outlook-arrow down")}</div>
     <p class="outlook-caption">${neutral ? "Direction withheld at this horizon" : `${up ? "Above" : "Below"} ${money(forecast.price)} at the target close`}</p>
     <div class="confidence-row">
-      <div class="confidence-ring" style="--meter:${confidence(forecast)}" aria-label="${confidence(forecast)} confidence"><span>${confidence(forecast)}</span></div>
-      <div class="confidence-copy"><h3>${neutral ? "Directional probability" : "Model confidence"}</h3><p>${neutral ? `${percent(forecast.probability)} odds of up` : strength} · ${pending && !expired ? "Outcome pending" : expired && pending ? "Awaiting price" : resultText(forecast.status)}</p></div>
+      <div class="confidence-ring" style="--meter:${neutral ? percent(forecast.probability) : confidence(forecast)}" aria-label="${neutral ? oddsUp(forecast) : `${confidence(forecast)} confidence`}"><span>${neutral ? percent(forecast.probability) : confidence(forecast)}</span></div>
+      <div class="confidence-copy"><h3>${neutral ? "Odds of closing higher" : "Model confidence"}</h3><p>${neutral ? oddsUp(forecast) : strength} · ${pending && !expired ? "Outcome pending" : expired && pending ? "Awaiting price" : resultText(forecast.status)}</p></div>
     </div>
     ${forecast.regime ? `<p class="outlook-caption">Market regime: ${escapeText(forecast.regime)}</p>` : ""}
     <p class="forecast-footer">${icon("schedule")}${targetLine}${mode === "live" && (!connected || unreachable) ? " · Saved forecast" : ""}</p>
     <div class="driver-area"><h3>Confidence reason</h3><p class="forecast-reason">${reason}</p>
       <div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div>
       <details class="forecast-explainer" id="confidence-details"${explanationOpen ? " open" : ""}>
-        <summary>Why ${confidence(forecast)}?</summary>
-        ${evidence ? `<div class="confidence-flow"><span><small>${blend ? "Original signal" : "Signal estimate"}</small><strong>${raw}</strong></span>
-          <span aria-hidden="true">→</span><span><small>Calibrated confidence</small><strong>${confidence(forecast)}</strong></span></div>
+        <summary>${neutral ? "Why withhold a call?" : `Why ${confidence(forecast)}?`}</summary>
+        ${evidence ? `<div class="confidence-flow"><span><small>${neutral ? "Original up odds" : blend ? "Original signal" : "Signal estimate"}</small><strong>${raw}</strong></span>
+          <span aria-hidden="true">→</span><span><small>${neutral ? "Calibrated up odds" : "Calibrated confidence"}</small><strong>${neutral ? percent(forecast.probability) : confidence(forecast)}</strong></span></div>
           <p>Past performance and sample size kept ${percent(evidence.weight)} of the original signal’s distance from 50%. It used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
           '<p>This earlier forecast has saved signals and confidence. New forecasts also save their calibration evidence.</p>'}
         ${Number.isFinite(evidence?.priceOnly) ? `<p>${evidence.newsInfluence > 0 ?
@@ -463,8 +464,8 @@ function rankMarkets(left, right) {
   const isConfidence = marketOrder === "confidence" || marketOrder === "low";
   const leftForecast = isConfidence ? currentForecast(left) : null;
   const rightForecast = isConfidence ? currentForecast(right) : null;
-  const a = isConfidence ? (!neutralForecast(leftForecast) ? confidenceValue(leftForecast) : null) : left.quote?.change;
-  const b = isConfidence ? (!neutralForecast(rightForecast) ? confidenceValue(rightForecast) : null) : right.quote?.change;
+  const a = isConfidence ? (leftForecast ? confidenceValue(leftForecast) : null) : left.quote?.change;
+  const b = isConfidence ? (rightForecast ? confidenceValue(rightForecast) : null) : right.quote?.change;
   if (!Number.isFinite(a) || !Number.isFinite(b)) {
     return Number(Number.isFinite(b)) - Number(Number.isFinite(a)) || left.name.localeCompare(right.name);
   }
@@ -482,7 +483,7 @@ function renderWatchlist() {
         <span><span class="ticker-symbol">${asset.symbol}</span><span class="ticker-name">${escapeText(asset.name)}</span></span></button>
       <span class="watch-price">${money(asset.quote?.price)}</span>
       <span>${changeBadge(asset.quote?.change)}</span>
-      <span class="watch-confidence">${forecast ? `<strong>${neutralForecast(forecast) ? "—" : confidence(forecast)}</strong><small class="${neutralForecast(forecast) ? "neutral" : up ? "positive" : "negative"}">${neutralForecast(forecast) ? "No clear call" : up ? "Upside" : "Downside"} · ${escapeText(horizonView(asset).label)}</small>` :
+      <span class="watch-confidence">${forecast ? `<strong>${(100 * confidenceValue(forecast)).toFixed(1)}% ${up ? "up" : "down"}</strong><small class="${neutralForecast(forecast) ? "neutral" : up ? "positive" : "negative"}">${neutralForecast(forecast) ? "No clear call" : up ? "Upside" : "Downside"} · ${escapeText(horizonView(asset).label)}</small>` :
         '<strong>—</strong><small>No active forecast</small>'}</span>
       <button class="pin-button" type="button" data-action="pin" data-symbol="${asset.symbol}" aria-label="${pinned ? "Unpin" : "Pin"} ${asset.symbol}" aria-pressed="${pinned}">${icon(pinned ? "check" : "add")}</button>
     </div>`;
@@ -494,7 +495,7 @@ function renderWatchlist() {
         `<option value="${id}"${marketOrder === id ? " selected" : ""}>${label}</option>`).join("")}</select>
       ${marketOrder === "random" ? '<button class="text-button" type="button" data-action="shuffle">Shuffle</button>' : ""}
     </div></div>
-    <div class="watch-row watch-head" aria-hidden="true"><span>Market</span><span>Price</span><span>Change</span><span>Confidence</span><span></span></div>
+    <div class="watch-row watch-head" aria-hidden="true"><span>Market</span><span>Price</span><span>Change</span><span>Model odds</span><span></span></div>
     <div class="watch-table">${rows.join("")}</div></section>`;
 }
 
@@ -736,9 +737,9 @@ function renderModel() {
     && (chosen === "all" || chosen === item.horizon)).slice(0, 100);
   const options = [["all", "All outcomes"], ["pending", "Pending"], ["correct", "Correct"], ["missed", "Incorrect"], ["flat", "Flat"], ["unavailable", "Unscored"]];
   return tabs + `<div class="model-summary">
-    ${metric("insights", summary.total ? percent(summary.hits / summary.total) : "—", "Directional accuracy", "Share of scored forecasts that got the direction right")}
+    ${metric("insights", summary.total ? percent(summary.hits / summary.total) : "—", "Directional accuracy", "All scored forecasts, including withheld calls")}
     ${metric("check", summary.total, "Scored forecasts", "Settled forecasts that updated the model")}
-    ${metric("psychology", summary.total ? (summary.error / summary.total).toFixed(3) : "—", "Brier score", "Probability error from 0 to 1. Lower is better.")}
+    ${metric("psychology", summary.total ? (summary.error / summary.total).toFixed(3) : "—", "Brier score", "50–50 odds score 0.250. Lower is better.")}
     ${metric("query_stats", summary.priceSamples ? `${(100 * summary.priceError / summary.priceSamples).toFixed(2)}%` : "—",
       "Average close error", `Based on ${summary.priceSamples} evaluated price estimates`)}
   </div>
@@ -773,7 +774,16 @@ function renderValidation() {
   const quality = horizon.quality || {};
   const live = quality.live || {}, history = quality.historical || {}, test = quality.audit;
   const error = value => Number.isFinite(value) ? value.toFixed(3) : "—";
-  const gate = live.count >= 42 ? live.threshold : history.threshold;
+  const minimum = live.minimumChecks || history.minimumChecks || 42;
+  const liveUsed = live.count >= minimum;
+  const gateEvidence = liveUsed ? live : history;
+  const gate = gateEvidence.threshold;
+  const qualified = Number.isFinite(gate);
+  const count = gateEvidence.count || 0;
+  const gateLabel = qualified ? percent(gate) : count >= minimum ? "No threshold qualified" : "Gathering evidence";
+  const gateDetail = qualified ? `${liveUsed ? "Live" : "Historical"} evidence · ${count} nonoverlapping checks` :
+    count >= minimum ? `${count} ${liveUsed ? "live" : "historical"} checks did not verify a reliable call threshold.` :
+    `${count} of at least ${minimum} nonoverlapping checks. Live checks replace the historical threshold once enough have settled.`;
   return `<section class="panel large-panel validation-panel">
     <div class="toolbar"><div><h2>Confidence calibration</h2><p>Forecast probability versus the share of closes that rose.</p></div>
       <div class="filters">${selectMarkets("validation-market", asset.symbol)}
@@ -782,7 +792,7 @@ function renderValidation() {
     <canvas id="calibration-chart" class="calibration-chart" role="img" aria-label="Calibration graph of archived and live predictions"></canvas>
     <div class="paper-legend calibration-legend"><span>Live · ${live.count || 0}</span><span>Walk-forward · ${history.count || 0}</span><span>Perfect calibration</span></div>
     <div class="validation-cards">
-      <div><small>Signal threshold</small><strong>${Number.isFinite(gate) ? percent(gate) : "Collecting evidence"}</strong></div>
+      <div><small>Signal threshold</small><strong>${gateLabel}</strong><span>${gateDetail}</span></div>
       <div><small>Live 80% range coverage</small><strong>${Number.isFinite(live.coverage) ? `${percent(live.coverage)} · ${live.rangeCount}` : "Waiting for outcomes"}</strong></div>
       <div><small>Recent live Brier error</small><strong>${error(live.recent)}</strong>${live.drift ? "<span>Higher than earlier results</span>" : ""}</div>
       <div><small>Frozen test Brier error</small><strong>${error(test?.model)}</strong><span>${test?.checks || 0} untouched test windows</span></div>
@@ -918,9 +928,10 @@ function renderTraining(assets) {
     </div>` : ""}
     <div class="training-totals">
       <div><strong>${number(total.candles)}</strong><span>Saved candles</span></div>
-      <div><strong>${number(total.examples)}</strong><span>Lifetime replay windows</span></div>
-      <div><strong>${number(total.lessons)}</strong><span>Chart windows learned</span></div>
+      <div><strong>${number(total.examples)}</strong><span>Replay trials across runs</span></div>
+      <div><strong>${number(total.lessons)}</strong><span>Windows in current models</span></div>
     </div>
+    <p class="batch-note">Replay totals include reused candles across horizons and rebuilds. See Validation for forecast results.</p>
     <p class="training-note">${escapeText(state.trainingNote || "Train with saved candles. Progress resumes where the last batch ended.")}</p>
     <details class="training-breakdown" id="training-coverage"${openedDetails.has("training-coverage") ? " open" : ""}>
       <summary>Data readiness</summary>
@@ -1422,11 +1433,11 @@ function renderTrainingProgress() {
     auditing: focus ? `Testing a frozen model for ${focus}` : "Testing a frozen model",
     returns: focus ? `Learning after-cost returns for ${focus}` : "Learning after-cost returns",
     paperAudit: "Testing the full paper portfolio",
-    saving: "Saving updated models", complete: "Batch saved", empty: "No new complete windows",
+    saving: "Saving updated models", complete: "Batch saved", empty: "No new complete windows in this check",
     failed: "The batch could not be saved", superseded: "Saved data changed during this batch"
   };
   byId("batch-stage").textContent = labels[phase] || labels.idle;
-  byId("batch-count").textContent = progress?.total ? `${progress.completed} of ${progress.total} horizons` : "—";
+  byId("batch-count").textContent = progress?.total ? `${progress.completed} of ${progress.total} horizons checked` : "—";
   byId("batch-trained").textContent = (progress?.trained || 0).toLocaleString();
   byId("batch-returns").textContent = (progress?.returnLabels || 0).toLocaleString();
   byId("batch-scored").textContent = (progress?.scored || 0).toLocaleString();
@@ -1441,7 +1452,8 @@ function renderTrainingProgress() {
   byId("batch-baseline").textContent = error(progress?.baselineError);
   const button = monitor.closest(".training-card").querySelector('[data-action="train"]');
   if (button) button.disabled = active;
-  drawTrainingTrace(byId("batch-chart"), (progress?.trace || []).filter(Array.isArray));
+  drawTrainingTrace(byId("batch-chart"), (progress?.trace || []).filter(Array.isArray), phase === "empty" ?
+    "No new trials were scored in this check" : "Waiting for scored direction trials");
   const trials = progress?.recentTrials || [];
   const key = trial => `${trial.market}/${trial.horizon}/${trial.referenceAt}`;
   const previous = trials.find(item => key(item) === trialChoice);
@@ -1533,7 +1545,7 @@ function drawTrialGraph(canvas, trial) {
   }
 }
 
-function drawTrainingTrace(canvas, traceData) {
+function drawTrainingTrace(canvas, traceData, emptyMessage) {
   const { context, width, height } = canvasContext(canvas);
   const start = 29;
   const end = width - 11;
@@ -1559,7 +1571,7 @@ function drawTrainingTrace(canvas, traceData) {
   context.setLineDash([]);
   if (!traceData.length) {
     context.textAlign = "center";
-    context.fillText("Scores appear after the warm-up examples", width / 2, height / 2);
+    context.fillText(emptyMessage, width / 2, height / 2);
     return;
   }
   const colors = ["#7954e7", "#346f87", "#9b5a24"];

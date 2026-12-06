@@ -64,6 +64,11 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - Two independent virtual books compare Signal Lab and momentum against $100 in cash. They use the same fresh observed prices, costs, risk limits and uncertainty margin. Each book shows balance, realized profit or loss after costs, closed trades, and drawdown. The test runs during normal foreground and background market updates, including while regular paper entries are paused or pending qualification.
 - Forward results, pending forecasts, captured prices and virtual positions persist across app restarts and in-place updates. The dashboard starts fresh on first use in 2.1 and collects evidence from subsequent live forecasts.
 
+## Signal Lab 2.1.1
+
+- The Watchlist shows the model's directional odds when it withholds a directional call. Confidence sorting uses the odds from every active forecast.
+- **Model → Validation** distinguishes a horizon that needs more evidence from one whose results have failed to qualify a confidence threshold. **Live training** separates the latest check from cumulative replay activity.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.

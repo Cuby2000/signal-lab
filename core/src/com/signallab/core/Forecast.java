@@ -45,7 +45,7 @@ final class Forecast {
         this(bar.at, issued, target, bar.close, evidence.calibrated(),
             model.estimateClose(bar.close, evidence.calibrated()), features,
             model.contributions(features, evidence.newsInfluence), headlines, evidence,
-            live == null ? 1 : (live.count() >= 42 || historical == null ? live.threshold() : historical.threshold()),
+            live == null ? 1 : (live.count() >= ForecastQuality.MINIMUM_CHECKS || historical == null ? live.threshold() : historical.threshold()),
             interval(model.estimateClose(bar.close, evidence.calibrated()), live, historical), null, netReturn, paperReturn, paperCutoff);
     }
 

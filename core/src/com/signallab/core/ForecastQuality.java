@@ -8,6 +8,7 @@ import org.json.JSONObject;
 
 /** A bounded history of independent forecasts scored before any learner updates. */
 final class ForecastQuality {
+    static final int MINIMUM_CHECKS = 42;
     private static final int LIMIT = 320;
     private static final int BINS = 10;
     private static final double[] GATES = {0.505, 0.515, 0.53, 0.55, 0.58, 0.63, 0.70};
@@ -35,7 +36,7 @@ final class ForecastQuality {
     double threshold() {
         if (!Double.isNaN(cachedGate)) return cachedGate;
         cachedGate = 1;
-        if (outcomes.size() < 42) return cachedGate;
+        if (outcomes.size() < MINIMUM_CHECKS) return cachedGate;
         // Choose the threshold on earlier calls, then qualify it on a later block.
         int split = outcomes.size() * 2 / 3;
         double selected = 1;
@@ -118,7 +119,7 @@ final class ForecastQuality {
             buckets.put(new JSONObject().put("n", counts[i]).put("forecast", predicted[i] / counts[i])
                 .put("actual", (double) ups[i] / counts[i]));
         }
-        return new JSONObject().put("count", count()).put("threshold", threshold() < 1 ? threshold() : JSONObject.NULL)
+        return new JSONObject().put("count", count()).put("minimumChecks", MINIMUM_CHECKS).put("threshold", threshold() < 1 ? threshold() : JSONObject.NULL)
             .put("buckets", buckets).put("rangeCount", ranges)
             .put("coverage", ranges > 0 ? (double) inRange / ranges : JSONObject.NULL)
             .put("recent", recentCount > 0 ? recent / recentCount : JSONObject.NULL)
