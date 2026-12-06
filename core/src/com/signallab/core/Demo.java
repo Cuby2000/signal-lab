@@ -26,7 +26,8 @@ final class Demo {
         double price = PRICES[index];
         double change = CHANGES[index];
         long last = market.crypto() ? now / Market.HOUR * Market.HOUR : Sessions.completedClose(now);
-        state.bars = bars(market, last, price, change);
+        state.bars = bars(market, last, price, change, false);
+        if (market.crypto()) state.minuteBars = bars(market, now / Market.MINUTE * Market.MINUTE, price, change / 6, true);
         List<Headline> sampleNews = new ArrayList<>();
         for (int i = 34; i < state.bars.size() - 30; i += market.crypto() ? 18 : 4) {
             long captured = state.bars.get(i).at - 10 * 60_000L;
@@ -36,23 +37,25 @@ final class Demo {
         }
         state.timeline.capture(sampleNews, now);
         state.applyNews(news(market, now), now);
-        for (HorizonState horizon : state.horizons.values()) replay(horizon, state.bars, state.timeline);
+        for (HorizonState horizon : state.horizons.values()) replay(horizon,
+            horizon.horizon.minute ? state.minuteBars : state.bars, state.timeline);
         state.quote = MarketFeeds.quote(price, change, market.crypto() ? now - 14_000 : last,
             market.crypto(), false, "", "Sample data");
         state.checkedAt = now;
         if (!market.crypto()) state.intraday = stockLine(last, price, change);
         state.issue(now);
+        if (market.crypto()) state.issueMinutes(now, new ReplaySeries(true, true, state.minuteBars, state.timeline));
         return state;
     }
 
-    private static List<Bar> bars(Market market, long last, double price, double change) {
+    private static List<Bar> bars(Market market, long last, double price, double change, boolean minute) {
         boolean crypto = market.crypto();
-        int count = crypto ? 810 : 198;
+        int count = minute ? 540 : crypto ? 810 : 198;
         List<Long> dates = new ArrayList<>();
         LocalDate date = Sessions.date(last);
         for (int i = 0; i < count; i++) {
             if (crypto) {
-                dates.add(last - i * Market.HOUR);
+                dates.add(last - i * (minute ? Market.MINUTE : Market.HOUR));
             } else {
                 while (!Sessions.isSession(date)) date = date.minusDays(1);
                 dates.add(Sessions.close(date));
@@ -65,8 +68,8 @@ final class Demo {
         prices[0] = price * .92;
         double momentum = 0;
         for (int i = 1; i < count; i++) {
-            momentum = 0.86 * momentum + .0024 * (random.nextDouble() - 0.47);
-            prices[i] = prices[i - 1] * (1 + momentum + .0014 * (random.nextDouble() - 0.5));
+            momentum = 0.86 * momentum + (minute ? .00024 : .0024) * (random.nextDouble() - 0.47);
+            prices[i] = prices[i - 1] * (1 + momentum + (minute ? .00014 : .0014) * (random.nextDouble() - 0.5));
         }
         if (crypto) {
             double base = price / (1 + change / 100);
@@ -99,8 +102,8 @@ final class Demo {
             Bar base = bars.get(i);
             Bar end = bars.get(i + horizon);
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, base.at);
-            Forecast forecast = new Forecast(base, base.at + 120_000, end.at,
-                LearningModel.inputs(bars, i, signal.value), signal.count, state.model, state.horizon);
+            Forecast forecast = new Forecast(base, base.at + (state.horizon.minute ? 5_000 : 120_000), end.at,
+                LearningModel.inputs(bars, i, signal.value, state.horizon.minute), signal.count, state.model, state.horizon);
             forecast.settle(end.close, state.model);
             state.forecasts.add(forecast);
         }

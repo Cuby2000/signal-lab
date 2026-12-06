@@ -14,7 +14,8 @@ public enum Market {
     SOL("Solana", "crypto", "SOL-USD", "Solana SOL crypto", "Coinbase Exchange"),
     SPY("S&P 500 ETF", "stock", "etf", "S&P 500 SPY ETF", "Nasdaq");
 
-    public static final long HOUR = 3_600_000L;
+    public static final long MINUTE = 60_000L;
+    public static final long HOUR = 60 * MINUTE;
     public static final long DAY = 24 * HOUR;
 
     public final String name;
@@ -33,6 +34,7 @@ public enum Market {
 
     public boolean crypto() { return kind.equals("crypto"); }
     int historyLimit() { return crypto() ? 12_000 : 1_800; }
+    static final int MINUTE_HISTORY = 4_800;
 
     public static final class Bar {
         public final long at;

@@ -284,8 +284,23 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> setContinuous(enabled));
         }
 
+        @JavascriptInterface public String refreshMinutes(String symbol) {
+            ForecastEngine engine = AndroidRuntime.engine(MainActivity.this);
+            if (AndroidRuntime.online(MainActivity.this)) engine.refreshMinutes(symbol.isEmpty() ? null : symbol);
+            try {
+                return engine.snapshot(false);
+            } catch (JSONException error) {
+                throw new IllegalStateException("Could not read minute data", error);
+            }
+        }
+
         @JavascriptInterface public String train() {
             AndroidRuntime.engine(MainActivity.this).trainCached(true);
+            return trainingProgress();
+        }
+
+        @JavascriptInterface public String replayHistory() {
+            AndroidRuntime.engine(MainActivity.this).trainCached(true, true);
             return trainingProgress();
         }
 

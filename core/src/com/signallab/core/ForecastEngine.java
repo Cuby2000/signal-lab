@@ -5,6 +5,7 @@ import com.signallab.core.Market.Headline;
 import com.signallab.core.Market.Readings;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -30,10 +31,13 @@ public final class ForecastEngine {
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService trainer = Executors.newSingleThreadExecutor();
     private final ExecutorService newsWorkers = Executors.newFixedThreadPool(4);
+    private final ExecutorService minuteWorkers = Executors.newFixedThreadPool(3);
     private final EnumMap<Market, InstrumentState> live = new EnumMap<>(Market.class);
     private final EnumMap<Market, InstrumentState> sample = new EnumMap<>(Market.class);
     private CompletableFuture<Void> active;
     private CompletableFuture<Void> newsRefresh;
+    private CompletableFuture<Void> minuteRefresh;
+    private final EnumMap<Market, Long> minuteAttempts = new EnumMap<>(Market.class);
     private CompletableFuture<Void> training;
     // Progress reads use this separate lock so charts can update during an atomic replay.
     private volatile TrainingProgress progress = new TrainingProgress(0, 0);
@@ -75,6 +79,8 @@ public final class ForecastEngine {
         trainingNote = "";
         lastQuotePoll = 0;
         lastNewsAttempt = 0;
+        minuteAttempts.clear();
+        minuteRefresh = null;
         progress = new TrainingProgress(0, 0);
     }
 
@@ -85,12 +91,15 @@ public final class ForecastEngine {
 
     public synchronized void importTrainingData(String contents) throws IOException, JSONException {
         if (!stateReadable) throw new IOException("Restore saved learning before importing data");
-        EnumMap<Market, List<Bar>> imported = TrainingArchive.parse(contents, System.currentTimeMillis());
+        TrainingArchive.Imported imported = TrainingArchive.parse(contents, System.currentTimeMillis());
         EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
         boolean changed = false;
-        for (Market market : imported.keySet()) {
+        for (Market market : Market.values()) {
+            if (!imported.regular.containsKey(market) && !imported.minute.containsKey(market)) continue;
             InstrumentState copy = InstrumentState.read(market, live.get(market).json());
-            if (copy.importTraining(imported.get(market))) {
+            boolean regular = copy.importTraining(imported.regular.getOrDefault(market, Collections.emptyList()), false);
+            boolean minute = copy.importTraining(imported.minute.getOrDefault(market, Collections.emptyList()), true);
+            if (regular || minute) {
                 next.put(market, copy);
                 changed = true;
             }
@@ -106,6 +115,10 @@ public final class ForecastEngine {
     }
 
     public synchronized CompletableFuture<Void> trainCached(boolean manual) {
+        return trainCached(manual, false);
+    }
+
+    public synchronized CompletableFuture<Void> trainCached(boolean manual, boolean rebuild) {
         if (!stateReadable) return CompletableFuture.completedFuture(null);
         if (training != null && !training.isDone()) return training;
         long now = System.currentTimeMillis();
@@ -122,15 +135,14 @@ public final class ForecastEngine {
         TrainingProgress batch = new TrainingProgress(now, horizons);
         progress = batch;
         EnumMap<Market, InstrumentState> source = new EnumMap<>(live);
-        training = CompletableFuture.runAsync(() -> replay(revision, imported, source, batch), trainer);
+        training = CompletableFuture.runAsync(() -> replay(revision, imported, source, batch, rebuild), trainer);
         return training;
     }
 
     private boolean hasTrainingWork() {
         for (InstrumentState instrument : live.values()) {
-            List<Bar> bars = instrument.trainingBars();
             for (HorizonState state : instrument.horizons.values()) {
-                if (state.training.needed(bars, state.horizon)) return true;
+                if (state.training.needed(instrument.trainingBars(state.horizon), state.horizon)) return true;
             }
         }
         return false;
@@ -140,27 +152,40 @@ public final class ForecastEngine {
         return progress.json();
     }
 
-    private void replay(long revision, long imported, EnumMap<Market, InstrumentState> source, TrainingProgress batch) {
+    private void replay(long revision, long imported, EnumMap<Market, InstrumentState> source,
+                        TrainingProgress batch, boolean rebuild) {
         try {
             int examples = 0;
             long now = System.currentTimeMillis();
             EnumMap<Market, EnumMap<Horizon, HistoricalTraining>> results = new EnumMap<>(Market.class);
             for (Market market : Market.values()) {
                 InstrumentState instrument = source.get(market);
-                List<Bar> bars = instrument.trainingBars();
                 ReplaySeries series = null;
+                ReplaySeries minuteSeries = null;
                 EnumMap<Horizon, HistoricalTraining> updated = new EnumMap<>(Horizon.class);
                 for (HorizonState state : instrument.horizons.values()) {
                     batch.focus(market, state.horizon);
-                    if (state.training.needed(bars, state.horizon)) {
-                        if (series == null) series = new ReplaySeries(market.crypto(), bars, instrument.timeline);
-                        HistoricalTraining copy = state.training.copy();
-                        while (copy.needed(bars, state.horizon)) {
-                            examples += copy.replay(state.horizon, series, now, batch);
+                    List<Bar> bars = instrument.trainingBars(state.horizon);
+                    String status = state.training.status(bars, state.horizon);
+                    if (state.training.needed(bars, state.horizon) || (rebuild && bars.size() > LearningModel.WARMUP + state.horizon.bars)) {
+                        if (state.horizon.minute && minuteSeries == null) {
+                            minuteSeries = new ReplaySeries(true, true, bars, instrument.timeline);
                         }
+                        if (!state.horizon.minute && series == null) {
+                            series = new ReplaySeries(market.crypto(), bars, instrument.timeline);
+                        }
+                        HistoricalTraining copy = state.training.copy();
+                        if (rebuild) copy.restart();
+                        int windows = 0;
+                        while (copy.needed(bars, state.horizon)) {
+                            windows += copy.replay(state.horizon, state.horizon.minute ? minuteSeries : series, now, batch);
+                        }
+                        copy.finishedBatch(windows, batch.currentLessons());
+                        examples += windows;
+                        status = windows > 0 ? "trained" : copy.status(bars, state.horizon);
                         updated.put(state.horizon, copy);
                     }
-                    batch.completedHorizon();
+                    batch.completedHorizon(status);
                 }
                 if (!updated.isEmpty()) results.put(market, updated);
             }
@@ -183,15 +208,68 @@ public final class ForecastEngine {
             return;
         }
         if (!results.isEmpty()) {
+            for (Market market : results.keySet()) {
+                for (Horizon horizon : results.get(market).keySet()) {
+                    if (!live.get(market).horizons.get(horizon).training.sameArchive(results.get(market).get(horizon))) {
+                        trainingNote = "More history arrived during training. The next batch can use it.";
+                        batch.phase("superseded");
+                        return;
+                    }
+                }
+            }
             batch.phase("saving");
             EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
             for (Market market : results.keySet()) next.put(market, live.get(market).withTraining(results.get(market)));
             store.write(encodeState(next));
             live.putAll(next);
         }
-        trainingNote = examples > 0 ? "Last batch evaluated " + examples + " historical windows."
-            : "No new complete training windows are available.";
+        trainingNote = examples > 0 ? "Last batch learned from " + batch.lessons() + " chart windows."
+            : "See Data readiness for the status of each market and horizon.";
         batch.phase(examples > 0 ? "complete" : "empty");
+    }
+
+    public synchronized CompletableFuture<Void> refreshMinutes(String symbol) {
+        if (!stateReadable) return CompletableFuture.completedFuture(null);
+        if (minuteRefresh != null && !minuteRefresh.isDone()) return minuteRefresh;
+        long now = System.currentTimeMillis();
+        long revision = stateRevision;
+        EnumMap<Market, CompletableFuture<List<Bar>>> requests = new EnumMap<>(Market.class);
+        for (Market market : Market.values()) {
+            if (!market.crypto() || (symbol != null && !market.name().equals(symbol))) continue;
+            if (now - minuteAttempts.getOrDefault(market, 0L) < 18_000) continue;
+            minuteAttempts.put(market, now);
+            List<Bar> cached = live.get(market).minuteBars;
+            requests.put(market, CompletableFuture.supplyAsync(() -> {
+                try {
+                    return feeds.minuteCandles(market, cached, now);
+                } catch (Exception unavailable) {
+                    return null;
+                }
+            }, minuteWorkers));
+        }
+        if (requests.isEmpty()) return CompletableFuture.completedFuture(null);
+        minuteRefresh = CompletableFuture.allOf(requests.values().toArray(new CompletableFuture<?>[0]))
+            .thenRun(() -> saveMinutes(requests, revision));
+        return minuteRefresh;
+    }
+
+    private synchronized void saveMinutes(EnumMap<Market, CompletableFuture<List<Bar>>> requests, long revision) {
+        if (revision != stateRevision) return;
+        EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
+        boolean changed = false;
+        try {
+            long now = System.currentTimeMillis();
+            for (Market market : requests.keySet()) {
+                InstrumentState prior = live.get(market);
+                InstrumentState updated = prior.withMinuteCandles(requests.get(market).join(), now);
+                next.put(market, updated);
+                changed |= prior.minuteBars != updated.minuteBars;
+            }
+            if (changed) store.write(encodeState(next));
+            live.putAll(next);
+        } catch (IOException | JSONException failure) {
+            notice = "The latest minute candles could not be saved.";
+        }
     }
 
     public synchronized CompletableFuture<Void> refresh(boolean manual) {
@@ -246,7 +324,7 @@ public final class ForecastEngine {
         }
         lastNewsAttempt = now;
         final long revision = stateRevision;
-        CompletableFuture<List<Headline>> primary = CompletableFuture.supplyAsync(() -> newsFeeds.official(now), newsWorkers);
+        CompletableFuture<List<Headline>> primary = newsFeeds.official(now, newsWorkers);
         EnumMap<Market, CompletableFuture<List<Headline>>> batches = new EnumMap<>(Market.class);
         for (Market market : Market.values()) {
             batches.put(market, primary.thenApplyAsync(official -> {
@@ -363,7 +441,7 @@ public final class ForecastEngine {
 
     public synchronized String snapshot(boolean demo) throws JSONException {
         long now = System.currentTimeMillis();
-        if (demo && (sample.isEmpty() || now / Market.HOUR != demoAt / Market.HOUR)) {
+        if (demo && (sample.isEmpty() || now / Market.MINUTE != demoAt / Market.MINUTE)) {
             for (Market market : Market.values()) sample.put(market, Demo.build(market, now));
             demoAt = now;
         }
@@ -374,6 +452,7 @@ public final class ForecastEngine {
         return new JSONObject().put("mode", demo ? "demo" : "live").put("now", now)
             .put("checkedAt", demo ? demoAt : lastAttempt).put("markets", markets)
             .put("training", !demo && training != null && !training.isDone())
+            .put("minuteRefreshing", !demo && minuteRefresh != null && !minuteRefresh.isDone())
             .put("newsRefreshing", !demo && newsRefresh != null && !newsRefresh.isDone())
             .put("trainingNote", demo ? "" : trainingNote)
             .put("refreshing", !demo && active != null && !active.isDone()).put("notice", demo ? "" : notice)

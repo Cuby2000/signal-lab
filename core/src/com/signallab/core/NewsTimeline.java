@@ -50,14 +50,27 @@ final class NewsTimeline {
         records.addAll(archive.values());
         records.sort(Comparator.comparingLong(item -> item.observed));
         if (records.size() > MAX_HEADLINES) records.subList(0, records.size() - MAX_HEADLINES).clear();
-        visible.sort(Comparator.comparingLong((Headline item) -> item.at).reversed());
-        return new ArrayList<>(visible.subList(0, Math.min(24, visible.size())));
+        Comparator<Headline> latestFirst = Comparator.comparingLong((Headline item) -> item.at).reversed();
+        visible.sort(latestFirst);
+        List<Headline> shown = new ArrayList<>();
+        for (Headline item : visible) {
+            if (NewsFeeds.primarySource(item.source)) shown.add(item);
+            if (shown.size() == 8) break;
+        }
+        for (Headline item : visible) {
+            if (!shown.contains(item)) shown.add(item);
+            if (shown.size() == 24) break;
+        }
+        shown.sort(latestFirst);
+        return shown;
     }
 
     Signal knownAt(Horizon horizon, long time) {
-        double scale = Market.HOUR * (horizon.crypto ? Math.max(3, horizon.bars * 1.4) : 24 * Math.sqrt(horizon.bars));
+        double scale = horizon.minute ? Market.MINUTE * Math.max(10, horizon.bars * 2)
+            : Market.HOUR * (horizon.crypto ? Math.max(3, horizon.bars * 1.4) : 24 * Math.sqrt(horizon.bars));
         double weightedScore = 0;
         double totalWeight = 0;
+        double events = 0;
         int count = 0;
         int i = lastObservedBy(time);
         for (; i >= 0; i--) {
@@ -67,11 +80,12 @@ final class NewsTimeline {
             if (age < 0 || age > 4 * scale) continue;
             double weight = Math.exp(-age / scale);
             if (item.source.equals("Federal Reserve")) weight *= 0.7;
+            if (NewsFeeds.macroRelease(item.source, item.title)) events += weight;
             weightedScore += weight * item.score;
             totalWeight += weight;
             count++;
         }
-        return new Signal(weightedScore / Math.max(1, totalWeight), count);
+        return new Signal(weightedScore / Math.max(1, totalWeight), Math.min(1, events), count);
     }
 
     private int lastObservedBy(long time) {
@@ -84,7 +98,7 @@ final class NewsTimeline {
         return low - 1;
     }
 
-    JSONObject reactions(Market market, List<Bar> observedBars) throws JSONException {
+    JSONObject reactions(Market market, List<Bar> observedBars, List<Bar> minuteBars) throws JSONException {
         Horizon shortHorizon = market.crypto() ? Horizon.ONE_HOUR : Horizon.NEXT_SESSION;
         Horizon longHorizon = market.crypto() ? Horizon.ONE_DAY : Horizon.FIVE_SESSIONS;
         JSONArray result = new JSONArray();
@@ -95,6 +109,7 @@ final class NewsTimeline {
             if (records.size() - 1 - i >= 6 && longMove == JSONObject.NULL) continue;
             result.put(new JSONObject().put("title", item.title).put("source", item.source)
                 .put("at", item.observed).put("score", item.score)
+                .put("minuteMove", market.crypto() ? reaction(minuteBars, item.observed, Horizon.FIFTEEN_MINUTES) : JSONObject.NULL)
                 .put("shortMove", reaction(observedBars, item.observed, shortHorizon))
                 .put("longMove", longMove));
         }
@@ -106,7 +121,7 @@ final class NewsTimeline {
         int reference = firstBarAtOrAfter(bars, observed);
         if (reference >= bars.size()) return JSONObject.NULL;
         Bar anchor = bars.get(reference);
-        if (anchor.at - observed > (horizon.crypto ? 2 * Market.HOUR : 5 * Market.DAY)) return JSONObject.NULL;
+        if (anchor.at - observed > (horizon.minute ? 2 * Market.MINUTE : horizon.crypto ? 2 * Market.HOUR : 5 * Market.DAY)) return JSONObject.NULL;
         long target = horizon.target(anchor.at);
         int end = firstBarAtOrAfter(bars, target);
         if (end >= bars.size() || bars.get(end).at != target) return JSONObject.NULL;
@@ -139,11 +154,12 @@ final class NewsTimeline {
     }
 
     static final class Signal {
-        final double value;
+        final double value, event;
         final int count;
 
-        Signal(double value, int count) {
+        Signal(double value, double event, int count) {
             this.value = value;
+            this.event = event;
             this.count = count;
         }
     }

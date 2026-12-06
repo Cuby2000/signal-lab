@@ -9,9 +9,11 @@ import org.json.JSONObject;
 final class LearningModel {
     static final int WARMUP = 30;
     static final String[] SIGNALS = {
-        "Price momentum", "Trend", "Relative strength", "Volume pressure", "Trading range", "News sentiment"
+        "Price momentum", "Trend", "Relative strength", "Volume pressure", "Trading range", "News sentiment",
+        "Economic release activity"
     };
-    static final int NEWS = SIGNALS.length;
+    static final int NEWS = 6;
+    static final int EVENT = 7;
     final double[] weights = new double[SIGNALS.length + 1];
     final double[] squaredGradient = new double[weights.length];
     final Score validation = new Score();
@@ -26,12 +28,12 @@ final class LearningModel {
     double recentWeight;
 
     LearningModel() {
-        weights[weights.length - 1] = 0.25;
+        weights[NEWS] = 0.25;
         for (int i = 0; i < squaredGradient.length; i++) squaredGradient[i] = 1;
     }
 
     static LearningModel fit(Horizon horizon, List<Bar> bars, int limit, NewsTimeline news) {
-        return fit(horizon, new ReplaySeries(horizon.crypto, bars, news), limit);
+        return fit(horizon, new ReplaySeries(horizon.crypto, horizon.minute, bars, news), limit);
     }
 
     static LearningModel fit(Horizon horizon, ReplaySeries series, int limit) {
@@ -82,6 +84,10 @@ final class LearningModel {
     }
 
     static double[] inputs(List<Bar> bars, int i, double headlineSignal) {
+        return inputs(bars, i, headlineSignal, false);
+    }
+
+    static double[] inputs(List<Bar> bars, int i, double headlineSignal, boolean minute) {
         Bar current = bars.get(i);
         double variance = 0;
         double gains = 0;
@@ -108,7 +114,7 @@ final class LearningModel {
                 }
             }
         }
-        double vol = Math.max(0.0005, Math.sqrt(variance / 20));
+        double vol = Math.max(minute ? 0.00005 : 0.0005, Math.sqrt(variance / 20));
         double momentum = Math.log(current.close / bars.get(i - 4).close) / (3 * vol);
         double trend = Math.log(shortMean / longMean) / (3 * vol);
         double strength = (gains - losses) / Math.max(1e-8, gains + losses);
@@ -116,7 +122,7 @@ final class LearningModel {
         pressure *= Math.sqrt(Math.min(5.0, current.volume / Math.max(1e-8, volume / 19)));
         double range = 2 * (current.close - min) / Math.max(1e-8, max - min) - 1;
         return new double[] { 1, Math.tanh(momentum), Math.tanh(trend), strength,
-            Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal };
+            Math.tanh(pressure), Math.max(-1, Math.min(1, range)), headlineSignal, 0 };
     }
 
     private double priceLogit(double[] features) {
@@ -134,7 +140,12 @@ final class LearningModel {
     }
 
     double newsProbability(double[] features, double influence) {
-        return probability(priceLogit(features) + influence * weights[NEWS] * features[NEWS]);
+        return probability(priceLogit(features) + influence
+            * (weights[NEWS] * features[NEWS] + weights[EVENT] * features[EVENT]));
+    }
+
+    static boolean hasNews(double[] features) {
+        return Math.abs(features[NEWS]) >= 0.02 || features[EVENT] >= 0.02;
     }
 
     double calibrate(double probability, Horizon horizon) {
@@ -180,6 +191,7 @@ final class LearningModel {
             updateWeight(i, features[i], priceResidual, rate, live);
         }
         if (Math.abs(features[NEWS]) >= 0.02) updateWeight(NEWS, features[NEWS], newsResidual, rate, live);
+        if (features[EVENT] >= 0.02) updateWeight(EVENT, features[EVENT], newsResidual, rate, live);
     }
 
     private void updateWeight(int index, double feature, double residual, double rate, boolean live) {
@@ -195,6 +207,7 @@ final class LearningModel {
             drivers[i] = weights[i + 1] * features[i + 1];
         }
         drivers[NEWS - 1] *= influence;
+        drivers[EVENT - 1] *= influence;
         return drivers;
     }
 
@@ -215,7 +228,7 @@ final class LearningModel {
         LearningModel model = new LearningModel();
         double[] weights = vector(object.getJSONArray("weights"));
         double[] gradient = vector(object.getJSONArray("gradient"));
-        if (weights.length != model.weights.length || gradient.length != model.weights.length) {
+        if (weights.length != gradient.length || (weights.length != model.weights.length && weights.length != EVENT)) {
             throw new JSONException("Unsupported model dimensions");
         }
         System.arraycopy(weights, 0, model.weights, 0, weights.length);

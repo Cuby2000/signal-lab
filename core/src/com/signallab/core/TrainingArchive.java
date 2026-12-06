@@ -18,11 +18,14 @@ final class TrainingArchive {
     private TrainingArchive() {}
 
     static List<Bar> merge(Market market, List<Bar> saved, List<Bar> added, List<Bar> live) {
+        return merge(market.historyLimit(), saved, added, live);
+    }
+
+    static List<Bar> merge(int limit, List<Bar> saved, List<Bar> added, List<Bar> live) {
         TreeMap<Long, Bar> merged = new TreeMap<>();
         for (Bar bar : saved) merged.put(bar.at, bar);
         for (Bar bar : added) merged.put(bar.at, bar);
         for (Bar bar : live) merged.put(bar.at, bar);
-        int limit = market.historyLimit();
         while (merged.size() > limit) merged.pollFirstEntry();
         return new ArrayList<>(merged.values());
     }
@@ -41,21 +44,30 @@ final class TrainingArchive {
 
     static String export(EnumMap<Market, InstrumentState> instruments) throws JSONException {
         JSONObject markets = new JSONObject();
+        JSONObject minutes = new JSONObject();
         for (InstrumentState instrument : instruments.values()) {
             markets.put(instrument.market.name(), rows(instrument.trainingBars()));
+            if (instrument.market.crypto()) minutes.put(instrument.market.name(), rows(instrument.minuteTrainingBars()));
         }
-        return new JSONObject().put("format", FORMAT).put("version", 1).put("markets", markets).toString();
+        return new JSONObject().put("format", FORMAT).put("version", 1).put("markets", markets)
+            .put("minuteMarkets", minutes).toString();
     }
 
-    static EnumMap<Market, List<Bar>> parse(String content, long now) throws JSONException {
+    static Imported parse(String content, long now) throws JSONException {
         JSONObject file = new JSONObject(content);
         if (!FORMAT.equals(file.optString("format")) || file.optInt("version") != 1) {
             throw new JSONException("Unsupported training file format");
         }
-        JSONObject markets = file.getJSONObject("markets");
+        Imported input = new Imported(parseMarkets(file.getJSONObject("markets"), now, false),
+            parseMarkets(file.optJSONObject("minuteMarkets"), now, true));
+        if (input.regular.isEmpty() && input.minute.isEmpty()) throw new JSONException("Training file has no candles");
+        return input;
+    }
+
+    private static EnumMap<Market, List<Bar>> parseMarkets(JSONObject markets, long now, boolean minute) throws JSONException {
         EnumMap<Market, List<Bar>> result = new EnumMap<>(Market.class);
+        if (markets == null) return result;
         Iterator<String> symbols = markets.keys();
-        int total = 0;
         while (symbols.hasNext()) {
             String symbol = symbols.next();
             Market market;
@@ -66,20 +78,28 @@ final class TrainingArchive {
             }
             List<Bar> bars = readRows(markets.getJSONArray(symbol));
             for (Bar bar : bars) {
-                if (!validImportedBar(market, bar, now)) throw new JSONException("Invalid candle for " + symbol);
+                if (!validImportedBar(market, bar, now, minute)) throw new JSONException("Invalid candle for " + symbol);
             }
-            result.put(market, bars);
-            total += bars.size();
+            if (!bars.isEmpty()) result.put(market, bars);
         }
-        if (total == 0) throw new JSONException("Training file has no candles");
         return result;
     }
 
-    private static boolean validImportedBar(Market market, Bar bar, long now) {
+    private static boolean validImportedBar(Market market, Bar bar, long now, boolean minute) {
         if (!bar.valid() || bar.at > now || bar.low > Math.min(bar.open, bar.close)
             || bar.high < Math.max(bar.open, bar.close)) return false;
+        if (minute) return market.crypto() && bar.at % Market.MINUTE == 0;
         if (market.crypto()) return bar.at % Market.HOUR == 0;
         LocalDate session = Sessions.date(bar.at);
         return Sessions.isSession(session) && Sessions.close(session) == bar.at;
+    }
+
+    static final class Imported {
+        final EnumMap<Market, List<Bar>> regular, minute;
+
+        Imported(EnumMap<Market, List<Bar>> regular, EnumMap<Market, List<Bar>> minute) {
+            this.regular = regular;
+            this.minute = minute;
+        }
     }
 }

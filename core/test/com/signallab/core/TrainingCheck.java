@@ -1,7 +1,9 @@
 package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
+import com.signallab.core.Market.Headline;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.json.JSONObject;
 
@@ -12,6 +14,9 @@ public final class TrainingCheck {
         batchCheckpointsResumeChronologically();
         comparisonsIgnoreOverlappingOutcomes();
         previousTrainingIsReadable();
+        minutesUseTheirOwnCloses();
+        chartCountUsesOnlyActualLessons();
+        releasesRequireAnObservedTimestamp();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -93,6 +98,67 @@ public final class TrainingCheck {
         assert old.model() == null;
         assert old.view().getLong("examples") == 124;
         assert old.view().getInt("passes") == 2;
+        LearningModel original = new LearningModel();
+        JSONObject oldModel = original.json();
+        oldModel.getJSONArray("weights").remove(LearningModel.EVENT);
+        oldModel.getJSONArray("gradient").remove(LearningModel.EVENT);
+        LearningModel migrated = LearningModel.read(oldModel);
+        assert migrated.weights[LearningModel.NEWS] == original.weights[LearningModel.NEWS];
+        assert migrated.weights[LearningModel.EVENT] == 0;
+    }
+
+    private static void minutesUseTheirOwnCloses() throws Exception {
+        List<Bar> minuteBars = new ArrayList<>();
+        long start = 1000 * Market.HOUR;
+        for (Bar bar : candles(370)) {
+            minuteBars.add(new Bar(start + minuteBars.size() * Market.MINUTE, bar.open, bar.high, bar.low, bar.close, bar.volume));
+        }
+        long latest = minuteBars.get(369).at;
+        InstrumentState state = new InstrumentState(Market.BTC);
+        InstrumentState ready = state.withMinuteCandles(minuteBars.subList(0, 369), latest - Market.MINUTE + 10_000);
+        Forecast shortForecast = ready.horizons.get(Horizon.ONE_MINUTE).latest();
+        Forecast longerForecast = ready.horizons.get(Horizon.FIFTEEN_MINUTES).latest();
+        assert shortForecast != null && shortForecast.target == latest;
+        assert longerForecast != null && longerForecast.target == latest + 14 * Market.MINUTE;
+        assert ready.primary().latest() == null;
+        InstrumentState advanced = ready.withMinuteCandles(Collections.singletonList(minuteBars.get(369)), latest + 10_000);
+        Forecast settled = advanced.horizons.get(Horizon.ONE_MINUTE).forecasts.get(0);
+        assert settled.actual == minuteBars.get(369).close;
+        assert shortForecast.status.equals("pending");
+        InstrumentState migrated = InstrumentState.read(Market.BTC, advanced.json());
+        assert migrated.minuteTrainingBars().size() == 370;
+        assert migrated.horizons.get(Horizon.ONE_MINUTE).forecasts.get(0).actual == settled.actual;
+        assert migrated.bars.isEmpty();
+    }
+
+    private static void chartCountUsesOnlyActualLessons() throws Exception {
+        List<Bar> bars = candles(120);
+        for (int i = 40; i < 55; i++) {
+            Bar bar = bars.get(i);
+            bars.set(i, new Bar(bar.at, 100, 101, 99, 100, bar.volume));
+        }
+        bars.remove(66);
+        Horizon horizon = Horizon.ONE_HOUR;
+        HistoricalTraining training = new HistoricalTraining();
+        TrainingProgress progress = monitor(horizon);
+        training.replay(horizon, series(bars), bars.get(bars.size() - 1).at, progress);
+        JSONObject report = new JSONObject(progress.json());
+        assert report.getInt("trained") == training.view().getInt("uniqueLessons");
+        assert report.getInt("trained") < report.getInt("examples");
+        assert report.getInt("skipped") > 0;
+    }
+
+    private static void releasesRequireAnObservedTimestamp() throws Exception {
+        long now = System.currentTimeMillis();
+        NewsTimeline timeline = new NewsTimeline();
+        timeline.capture(Collections.singletonList(new Headline("Payroll employment increases", "Bureau of Labor Statistics",
+            "https://www.bls.gov/news.release/empsit.nr0.htm", now - Market.MINUTE, now, 0)), now);
+        assert timeline.knownAt(Horizon.FIFTEEN_MINUTES, now - 1).event == 0;
+        assert timeline.knownAt(Horizon.FIFTEEN_MINUTES, now).event > 0;
+        assert NewsFeeds.permittedLink("https://www.ecb.europa.eu//press/pr/example.html");
+        assert !NewsFeeds.permittedLink("https://www.bls.gov.example.org/news.release/empsit.nr0.htm");
+        assert NewsFeeds.macroRelease("Bureau of Economic Analysis", "Gross domestic product and personal income");
+        assert !NewsFeeds.macroRelease("Bureau of Economic Analysis", "GDP by county and metro area");
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

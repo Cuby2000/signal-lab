@@ -37,7 +37,7 @@ final class HorizonState {
         Forecast previous = latest();
         if (previous != null && previous.reference >= reference.at) return;
         long target = horizon.target(reference.at);
-        if (target - now < 5 * 60_000L) return;
+        if (target - now < (horizon.minute ? 8_000 : 5 * Market.MINUTE)) return;
         if (model.moveSamples == 0) model.seedMoves(horizon, bars, bars.size() - 1);
         forecasts.add(new Forecast(reference, now, target, inputs, headlines, model, horizon,
             training.model(), training.preference(liveComparison)));
@@ -51,7 +51,7 @@ final class HorizonState {
             if (actual != null) {
                 forecast.settle(actual.close, model);
                 forecast.compare(liveComparison);
-            } else if (now - forecast.target > (horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
+            } else if (now - forecast.target > (horizon.minute ? 3 * Market.HOUR : horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
                 forecast.status = "unavailable";
             }
         }
@@ -81,7 +81,8 @@ final class HorizonState {
     JSONObject view() throws JSONException {
         Forecast forecast = latest();
         ForecastComparison.Preference preference = training.preference(liveComparison);
-        return new JSONObject().put("id", horizon.id).put("label", horizon.label)
+        return new JSONObject().put("id", horizon.id).put("label", horizon.label).put("bars", horizon.bars)
+            .put("minute", horizon.minute)
             .put("forecast", forecast == null ? JSONObject.NULL : forecastView(forecast))
             .put("stats", model == null ? new LearningModel().stats() : model.stats())
             .put("newsInfluence", model == null ? 0 : model.newsScore.influence(horizon))

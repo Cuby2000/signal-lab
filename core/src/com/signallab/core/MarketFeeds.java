@@ -29,6 +29,7 @@ final class MarketFeeds {
     private static final DateTimeFormatter QUOTE_DATE = DateTimeFormatter.ofPattern("MMM d, uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.US);
     private final ConcurrentHashMap<Market, Long> archiveChecks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Market, Long> minuteBackfills = new ConcurrentHashMap<>();
 
     Readings collect(Market market, List<Bar> cached, int savedCount, long now) {
         Readings inputs = new Readings();
@@ -70,6 +71,33 @@ final class MarketFeeds {
         return market.crypto() ? cryptoQuote(market, bars) : stockQuote(market);
     }
 
+    List<Bar> minuteCandles(Market market, List<Bar> cached, long now) throws Exception {
+        long end = now / 15_000 * 15_000;
+        TreeMap<Long, Bar> additions = new TreeMap<>();
+        boolean initial = cached.isEmpty();
+        addCrypto(additions, market, end, now, Market.MINUTE, initial ? 285 : 65);
+        if (!initial && !additions.isEmpty() && now - minuteBackfills.getOrDefault(market, 0L) >= 3 * Market.MINUTE) {
+            long oldest = cached.get(0).at;
+            long latest = cached.get(cached.size() - 1).at;
+            long firstFetched = additions.firstKey();
+            boolean fillGap = firstFetched > latest + Market.MINUTE;
+            if (fillGap || cached.size() < Market.MINUTE_HISTORY - 120) {
+                minuteBackfills.put(market, now);
+                long pageEnd = (fillGap ? firstFetched : oldest) - Market.MINUTE;
+                try {
+                    addCrypto(additions, market, pageEnd, now, Market.MINUTE, 295);
+                    if (cached.size() < 600 && !fillGap) {
+                        addCrypto(additions, market, additions.firstKey() - Market.MINUTE, now, Market.MINUTE, 295);
+                    }
+                } catch (Exception ignored) {
+                    // The newest completed minutes are useful while older data is unavailable.
+                }
+            }
+        }
+        if (additions.isEmpty()) throw new IOException("No completed minute candles");
+        return new ArrayList<>(additions.values());
+    }
+
     private static List<Bar> cryptoBars(Market market, List<Bar> cached, long now) throws Exception {
         long end = (now / Market.HOUR + 1) * Market.HOUR;
         TreeMap<Long, Bar> result = new TreeMap<>();
@@ -107,13 +135,18 @@ final class MarketFeeds {
 
     private static void addCrypto(TreeMap<Long, Bar> result, Market market, long end, long now)
         throws Exception {
-        String range = "&start=" + Instant.ofEpochMilli(end - 295 * Market.HOUR)
+        addCrypto(result, market, end, now, Market.HOUR, 295);
+    }
+
+    private static void addCrypto(TreeMap<Long, Bar> result, Market market, long end, long now, long interval, int count)
+        throws Exception {
+        String range = "&start=" + Instant.ofEpochMilli(end - count * interval)
             + "&end=" + Instant.ofEpochMilli(end);
-        JSONArray rows = new JSONArray(request(COINBASE + market.providerId + "/candles?granularity=3600" + range));
+        JSONArray rows = new JSONArray(request(COINBASE + market.providerId + "/candles?granularity=" + interval / 1000 + range));
         if (rows.length() == 0) throw new IOException("Empty candles");
         for (int i = 0; i < rows.length(); i++) {
             JSONArray row = rows.getJSONArray(i);
-            Bar bar = new Bar(row.getLong(0) * 1000 + Market.HOUR, row.getDouble(3), row.getDouble(2),
+            Bar bar = new Bar(row.getLong(0) * 1000 + interval, row.getDouble(3), row.getDouble(2),
                 row.getDouble(1), row.getDouble(4), row.getDouble(5));
             if (bar.at <= now && bar.valid()) result.put(bar.at, bar);
         }

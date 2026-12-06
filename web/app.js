@@ -60,6 +60,7 @@ let modelFilter = "all";
 let modelHorizon = "all";
 let outcomeFilter = "all";
 let newsFilter = selected;
+let newsSource = "all";
 let marketKind = stored("market-kind", "all");
 if (!["all", "stock", "crypto"].includes(marketKind)) marketKind = "all";
 let marketOrder = stored("market-order", "confidence");
@@ -77,6 +78,7 @@ let trainingProgress = null;
 let trainingPoll = 0;
 let progressRequest = false;
 let observedBatch = 0;
+const openedDetails = new Set();
 
 function networkOnline() {
   return native?.online ? native.online() : navigator.onLine;
@@ -115,6 +117,9 @@ function horizonView(asset) {
 }
 
 function forecastRemaining(target) {
+  const seconds = Math.ceil((target - Date.now()) / 1000);
+  if (seconds <= 0) return "Waiting for the close";
+  if (seconds < 60) return `in ${seconds}s`;
   const minutes = Math.max(1, Math.ceil((target - Date.now()) / 60_000));
   if (minutes < 60) return `in ${minutes} min`;
   if (minutes < 1440) return `in ${Math.floor(minutes / 60)}h ${minutes % 60}m`;
@@ -176,11 +181,14 @@ function syncHeader() {
   byId("side-description").textContent = mode === "demo" ? "Simulated markets" :
     native ? (continuous ? "Continuous training" : background ? `Background · ${background} min` : "Background training off") : "Live market inputs";
   const connection = byId("connection");
+  const viewed = route === "overview" ? market(selected) : null;
+  const minuteCheck = viewed && horizonView(viewed).minute ? viewed.minuteCheckedAt : 0;
   connection.dataset.status = !connected ? "offline" : unreachable ? "unreachable" : "online";
   byId("connection-label").textContent = !connected ? "Offline" : unreachable ? "Workspace unreachable" : "Online";
   byId("connection-detail").textContent = !connected ?
     (native ? "Cached markets and historical training are available." : "Showing available cached information.") :
     unreachable ? "Market updates are delayed." :
+    mode === "live" && minuteCheck ? `Minute feed checked ${relative(minuteCheck).toLowerCase()}` :
     mode === "live" && state?.checkedAt ? `Last feed check ${relative(state.checkedAt).toLowerCase()}` : "";
   const notice = byId("notice");
   notice.textContent = state?.notice || "";
@@ -247,25 +255,31 @@ function quoteStatus(asset) {
 
 function renderChart(asset) {
   const [status, dot] = quoteStatus(asset);
-  const pair = asset.kind === "crypto" ? `${asset.symbol}/USD` : `${asset.symbol} · U.S. equity`;
-  const when = asset.quote?.time ? ` · ${asset.quote.open ? clock.format(asset.quote.time) : monthDay.format(asset.quote.time)}` : "";
-  const pointLabel = range === "1D" && asset.kind === "stock" ? "last trading session" : range;
   const horizon = horizonView(asset);
+  const pair = asset.kind === "crypto" ? `${asset.symbol}/USD${horizon.minute ? " · Minute close" : ""}` : `${asset.symbol} · U.S. equity`;
+  const when = asset.quote?.time ? ` · ${asset.quote.open ? clock.format(asset.quote.time) : monthDay.format(asset.quote.time)}` : "";
+  const ranges = horizon.minute ? ["1H", "2H", "4H"] : ["1D", "1W", "1M"];
+  const activeRange = ranges.includes(range) ? range : ranges[0];
+  const pointLabel = activeRange === "1D" && asset.kind === "stock" ? "last trading session" : activeRange;
+  const lastMinute = asset.minuteChart?.at(-1);
+  const minuteFresh = mode === "live" && connected && !asset.minuteUnavailable && lastMinute && Date.now() - lastMinute[0] < 120_000;
+  const minuteLabel = state.minuteRefreshing ? "Checking minute candles…" : asset.minuteUnavailable ?
+    "Minute feed unavailable · Saved candles" : lastMinute ? `Latest minute close ${clock.format(lastMinute[0])}` : "Waiting for minute candles";
   const forecast = currentForecast(asset);
   const direction = forecast ? (forecast.probability >= .5 ? "upside" : "downside") : "";
   const overlay = forecast ? ` ${confidence(forecast)} ${direction} forecast at ${timestamp.format(forecast.target)}.` : "";
   const metrics = forecast ? `<div class="chart-forecast-metrics">
     <div><small>${Number.isFinite(forecast.estimate) ? "Estimated close" : "Reference close"}</small><strong>${money(forecast.estimate ?? forecast.price)}</strong>${estimatedMove(forecast)}</div>
     <div><small>Direction confidence</small><strong>${confidence(forecast)}</strong><span>${direction === "upside" ? "Upside" : "Downside"}</span></div>
-    <div><small>Target close</small><strong>${timestamp.format(forecast.target)}</strong><span>${forecastRemaining(forecast.target)}</span></div>
+    <div><small>Target close</small><strong>${timestamp.format(forecast.target)}</strong><span data-countdown="${forecast.target}">${forecastRemaining(forecast.target)}</span></div>
   </div>` : '<p class="chart-forecast-metrics chart-forecast-empty">Waiting for an active forecast at this horizon.</p>';
   return `<section class="panel chart-panel" aria-label="${escapeText(asset.name)} price chart">
     <div class="chart-head">
       <div class="chart-asset">${assetMark(asset.symbol)}<div><h2 class="chart-title">${escapeText(asset.name)}</h2><p class="chart-pair">${pair}</p></div></div>
-      <div class="segment" aria-label="Chart time range">${["1D", "1W", "1M"].map((value) =>
-        `<button type="button" data-action="range" data-range="${value}" aria-pressed="${range === value}">${value}</button>`).join("")}</div>
+      <div class="segment" aria-label="Chart time range">${ranges.map((value) =>
+        `<button type="button" data-action="range" data-range="${value}" aria-pressed="${activeRange === value}">${value}</button>`).join("")}</div>
     </div>
-    <div class="chart-quote"><strong class="chart-price">${money(asset.quote?.price)}</strong>${changeBadge(asset.quote?.change, true)}</div>
+    <div class="chart-quote"><strong class="chart-price">${money(horizon.minute ? lastMinute?.[1] : asset.quote?.price)}</strong>${horizon.minute ? "" : changeBadge(asset.quote?.change, true)}</div>
     <div class="chart-horizon"><span>Forecast horizon</span><div class="segment" role="group" aria-label="Forecast horizon">${horizonChoices(asset).map((item) => {
       const available = item.forecast?.status === "pending" && item.forecast.target > Date.now();
       return `<button type="button" data-action="horizon" data-horizon="${escapeText(item.id)}" aria-pressed="${item.id === horizon.id}">
@@ -274,7 +288,7 @@ function renderChart(asset) {
     ${metrics}
     <div class="chart-frame"><canvas id="main-chart" tabindex="0" role="img" aria-label="${escapeText(asset.name)} price during ${pointLabel}.${escapeText(overlay)} Use arrow keys to inspect prices and the forecast."></canvas><div class="chart-tip" id="chart-tip" hidden></div></div>
     ${forecast ? '<div class="chart-key"><span><i></i>Observed price</span><span><i></i>Forecast window</span></div>' : ""}
-    <div class="chart-footer"><span><i class="feed-dot ${dot}"></i>${status}</span><span>${mode === "demo" ? "USD" : escapeText(asset.source)}${when}</span></div>
+    <div class="chart-footer"><span><i class="feed-dot ${horizon.minute ? (minuteFresh ? "good" : "idle") : dot}"></i>${horizon.minute ? minuteLabel : status}</span><span>${mode === "demo" ? "Sample data" : escapeText(asset.source)}${horizon.minute ? "" : when}</span></div>
   </section>`;
 }
 
@@ -286,7 +300,9 @@ function renderForecast(asset) {
   const header = `<div class="forecast-head"><div class="forecast-label"><span class="forecast-icon">${icon("stars")}</span>Model forecast</div><span class="horizon">${escapeText(horizon.label)}</span></div>
     <label class="forecast-market"><span>Market</span><select id="forecast-market" aria-label="Forecast market">${selector}</select></label>`;
   if (!forecast) {
-    const detail = state.refreshing ? "Gathering price history and recent headlines." : "A forecast will appear when fresh price history is available.";
+    const detail = horizon.minute ? (!asset.minuteChart?.length ? "Waiting for completed Coinbase minute candles." :
+      "A forecast needs a fresh minute close and enough consecutive candles for this horizon.") :
+      state.refreshing ? "Gathering price history and recent headlines." : "A forecast will appear when fresh price history is available.";
     return `<section class="forecast-card" aria-label="Model forecast">${header}${blank("Waiting for a forecast", detail, "insights")}</section>`;
   }
   const up = forecast.probability >= .5;
@@ -354,7 +370,7 @@ function titleBadge(score) {
 function headlines(items) {
   return items.map((item) => {
     const line = `<span class="headline-icon">${icon("article")}</span>
-      <span><span class="headline-title">${escapeText(item.title)}</span><span class="headline-meta">${escapeText(item.source)} · ${relative(item.at)}${item.symbol ? ` · ${item.symbol}` : ""}</span></span>
+      <span><span class="headline-title">${escapeText(item.title)}</span><span class="headline-meta">${escapeText(item.source)} · ${relative(item.at)}${item.symbol ? ` · ${item.symbol}` : ""}${FIRST_PARTY.has(item.source) ? " · Primary source" : ""}</span></span>
       ${titleBadge(item.score)}`;
     if (safeArticle(item.url)) {
       return `<button class="headline" type="button" data-action="article" data-url="${escapeText(item.url)}">${line}</button>`;
@@ -500,6 +516,7 @@ function renderModel() {
 function renderTraining(assets) {
   const total = assets.reduce((sum, asset) => {
     sum.candles += asset.training?.candles || 0;
+    sum.candles += asset.training?.minuteCandles || 0;
     for (const horizon of horizonChoices(asset)) {
       const training = horizon.training || {};
       sum.examples += training.examples || 0;
@@ -520,8 +537,13 @@ function renderTraining(assets) {
   return `<section class="panel large-panel training-card">
     <div class="toolbar"><div><h2>Historical training</h2><p class="training-status"><span class="feed-dot ${state.training || session ? "good" : "idle"}"></span>${status}</p></div>${train}</div>
     ${mode === "live" ? `<div class="batch-monitor" id="batch-monitor">
-      <div class="batch-head"><div><h3>Live training</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">0 of 21 horizons</strong></div>
+      <div class="batch-head"><div><h3>Live training</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">—</strong></div>
       <progress id="batch-progress" value="0" max="1" aria-label="Batch progress"></progress>
+      <div class="training-live-counts">
+        <div><strong id="batch-trained">0</strong><span>Charts used to learn</span></div>
+        <div><strong id="batch-scored">0</strong><span>Blind trials scored</span></div>
+        <div><strong id="batch-skipped">0</strong><span>Trial starts skipped</span></div>
+      </div>
       <p class="batch-note" id="batch-timing"></p>
       <div class="batch-plot-head"><h3>Probability error</h3><span>Lower is better</span></div>
       <div class="batch-lanes">
@@ -541,17 +563,35 @@ function renderTraining(assets) {
         <canvas id="trial-chart" role="img" aria-label="Known historical prices and the revealed close"></canvas>
         <div class="chart-key"><span><i></i>Known candle history</span><span><i></i>Revealed outcome</span></div>
       </div>
-      <details class="training-breakdown batch-activity" id="batch-activity" hidden>
+      <details class="training-breakdown batch-activity" id="batch-activity"${openedDetails.has("batch-activity") ? " open" : ""} hidden>
         <summary>Batch by market and horizon</summary><div id="batch-runs"></div>
       </details>
     </div>` : ""}
     <div class="training-totals">
       <div><strong>${number(total.candles)}</strong><span>Saved candles</span></div>
       <div><strong>${number(total.examples)}</strong><span>Lifetime replay windows</span></div>
-      <div><strong>${number(total.lessons)}</strong><span>Lessons in adaptive models</span></div>
+      <div><strong>${number(total.lessons)}</strong><span>Chart windows learned</span></div>
     </div>
     <p class="training-note">${escapeText(state.trainingNote || "Train with saved candles. Progress resumes where the last batch ended.")}</p>
-    <details class="training-breakdown"><summary>Training by market and horizon</summary>${assets.flatMap((asset) => horizonChoices(asset).map((item) => {
+    <details class="training-breakdown" id="training-coverage"${openedDetails.has("training-coverage") ? " open" : ""}>
+      <summary>Data readiness</summary>
+      <div class="training-readiness">
+        <p>Training resumes when new complete candles arrive. A chart can teach more than one horizon, so the chart count is per horizon.</p>
+        ${mode === "live" ? `<div>
+          <button class="text-button" type="button" data-action="sync-training"${!connected || state.refreshing || state.minuteRefreshing ? " disabled" : ""}>${icon("sync")}Sync source data</button>
+          <button class="text-button" type="button" data-action="replay-history"${state.training ? " disabled" : ""}>${icon("replay")}Replay saved history</button>
+        </div>` : ""}
+      </div>
+      ${assets.flatMap(asset => horizonChoices(asset).map(item => {
+        const coverage = item.coverage || {};
+        const note = coverage.trainedThrough ? `Last learned from ${timestamp.format(coverage.trainedThrough)}` :
+          coverage.latest ? `Newest candle ${timestamp.format(coverage.latest)}` : "Waiting for source data";
+        return `<div class="training-market"><strong>${asset.symbol} · ${escapeText(item.label)}</strong>
+          <span>${number(coverage.candles)} candles<small>${note}</small></span>
+          <span class="readiness-status">${readinessLabel(coverage.status)}</span></div>`;
+      })).join("")}
+    </details>
+    <details class="training-breakdown" id="training-comparison"${openedDetails.has("training-comparison") ? " open" : ""}><summary>Training by market and horizon</summary>${assets.flatMap((asset) => horizonChoices(asset).map((item) => {
       const training = item.training || {};
       const adaptive = item.adaptive || {};
       const history = adaptive.history || {};
@@ -564,6 +604,11 @@ function renderTraining(assets) {
     })).join("")}</details>
     <div class="training-actions"><div><strong>Training data</strong><small>Historical candles in JSON</small></div><div>${dataActions}</div></div>
   </section>`;
+}
+
+function readinessLabel(status) {
+  return ({ trained: "Trained", ready: "Ready to train", "caught-up": "Caught up", gaps: "History gaps",
+    flat: "No price changes", insufficient: "Need more candles", running: "Training" })[status] || "Waiting for data";
 }
 
 function metric(glyph, value, label, detail) {
@@ -581,6 +626,9 @@ function historyRow(item) {
   </div>`;
 }
 
+const FIRST_PARTY = new Set(["Federal Reserve", "SEC", "Apple Newsroom", "NVIDIA Newsroom", "Bureau of Labor Statistics",
+  "Bureau of Economic Analysis", "European Central Bank", "Bank for International Settlements"]);
+
 function renderNews() {
   const assets = state.markets.filter((asset) => newsFilter === "all" || asset.symbol === newsFilter);
   const unique = new Map();
@@ -588,7 +636,9 @@ function renderNews() {
     .sort((a, b) => b.at - a.at).forEach((item) => {
       if (!unique.has(item.title)) unique.set(item.title, item);
     });
-  const items = Array.from(unique.values());
+  const all = Array.from(unique.values());
+  const items = all.filter(item => newsSource === "all" || (newsSource === "primary" && FIRST_PARTY.has(item.source))
+    || (newsSource === "reporting" && !FIRST_PARTY.has(item.source)));
   const focus = newsFilter === "all" ? market(selected) || assets[0] : assets[0];
   const last = assets.reduce((latest, asset) => Math.max(latest, asset.newsCheckedAt || 0), 0);
   const status = mode === "demo" ? "Sample headlines" :
@@ -598,14 +648,18 @@ function renderNews() {
   return `<section class="panel large-panel feed-panel">
     <div class="toolbar"><div><h2>Latest headlines</h2><p class="news-check" role="status">${status}</p></div>
       <div class="filters">${selectMarkets("news-filter", newsFilter)}
+      <select class="filter" id="news-source" aria-label="Filter by news source">${[
+        ["all", "All sources"], ["primary", "Primary sources"], ["reporting", "Market reporting"]].map(([key, label]) =>
+          `<option value="${key}"${newsSource === key ? " selected" : ""}>${label}</option>`).join("")}</select>
       <button class="primary-button" type="button" data-action="refresh-news"${mode === "live" && (state.newsRefreshing || !connected) ? " disabled" : ""}>${icon("refresh")}Refresh news</button></div>
     </div>
-    ${items.length ? headlines(items) : blank("No recent eligible headlines", "Check a different market or refresh the feed.", "article")}
+    ${items.length ? headlines(items) : blank("No recent eligible headlines", "Change the filters or refresh the feed.", "article")}
   </section>${focus ? newsImpact(focus) : ""}`;
 }
 
 function newsImpact(asset) {
   const impact = asset.newsImpact || {};
+  const minute = asset.kind === "crypto";
   const returnValue = (value) => Number.isFinite(value) ? changeBadge(value, true) : '<span class="neutral">Pending</span>';
   const cells = horizonChoices(asset).map((horizon) => {
     const live = horizon.stats.newsScore || {};
@@ -617,16 +671,17 @@ function newsImpact(asset) {
     return `<div class="news-evidence-row"><strong>${escapeText(horizon.label)}</strong>
       <span>${priceError}</span><span>${newsError}</span><span>${label}</span>
       <span>${horizon.newsInfluence > 0 ? percent(horizon.newsInfluence) :
-        live.total >= 8 * Number.parseInt(horizon.id, 10) ? "Price only" : "Collecting evidence"}</span></div>`;
+        live.total >= 8 * (horizon.bars || Number.parseInt(horizon.id, 10)) ? "Price only" : "Collecting evidence"}</span></div>`;
   }).join("");
   return `<section class="panel large-panel news-impact">
     <div class="toolbar"><div><h2>${escapeText(asset.name)} · News and market moves</h2>
       <p>Observed moves from the first completed close after each headline was captured.</p></div>
       <span class="tag neutral">${impact.tracked || 0} tracked</span></div>
-    ${impact.items?.length ? `<div class="reaction-row news-table-head">
-       <span>Headline</span><span>${escapeText(impact.shortLabel)}</span><span>${escapeText(impact.longLabel)}</span></div>
-      ${impact.items.map(item => `<div class="reaction-row"><div><strong>${escapeText(item.title)}</strong>
+    ${impact.items?.length ? `<div class="reaction-row ${minute ? "reaction-minutes" : ""} news-table-head">
+       <span>Headline</span>${minute ? "<span>15 min</span>" : ""}<span>${escapeText(impact.shortLabel)}</span><span>${escapeText(impact.longLabel)}</span></div>
+      ${impact.items.map(item => `<div class="reaction-row ${minute ? "reaction-minutes" : ""}"><div><strong>${escapeText(item.title)}</strong>
         <small>${escapeText(item.source)} · Captured ${relative(item.at).toLowerCase()}</small></div>
+        ${minute ? `<span>${returnValue(item.minuteMove)}</span>` : ""}
         <span>${returnValue(item.shortMove)}</span><span>${returnValue(item.longMove)}</span></div>`).join("")}` :
       blank("Waiting for captured headlines", "Market moves will appear as target closes arrive.", "insights")}
   </section><section class="panel large-panel news-impact">
@@ -662,7 +717,7 @@ function renderSettings() {
     </section>
     <section class="panel settings-panel large-panel">
       <h2>About the forecasts</h2>
-      <details open><summary>Inputs and data sources</summary><p>Coinbase Exchange and Nasdaq supply candles and quotes. News combines selected financial publishers with releases from the Federal Reserve, SEC, and company newsrooms.</p></details>
+      <details open><summary>Inputs and data sources</summary><p>Coinbase Exchange supplies crypto minute and hourly candles. Nasdaq supplies stock session closes. News sources include the Federal Reserve, SEC, BLS, BEA, ECB, BIS, issuer newsrooms, and selected financial publishers.</p></details>
       <details><summary>How the model learns</summary><p>The model fits patterns in momentum, trend, relative strength, volume, trading ranges, and headline tone. Each new forecast is scored against the matching closing price. Correct and incorrect outcomes both update the model. Flat closes and missing prices are excluded from accuracy.</p></details>
       <details><summary>What confidence means</summary><p>Confidence estimates the chance of finishing above or below the reference close. Past forecast results help calibrate it toward 50%. The estimated close combines the directional signal with typical price moves for the selected horizon.</p></details>
       <details><summary>When background training runs</summary><p>Scheduled training runs when Android allows it, including with saved data offline. Continuous sessions use a foreground service and are subject to Android’s time limits. Reopen Signal Lab after a force stop to resume scheduled training.</p></details>
@@ -680,20 +735,29 @@ function safeArticle(url) {
       "www.federalreserve.gov": ["/newsevents/"],
       "www.sec.gov": ["/newsroom/", "/news/"],
       "www.apple.com": ["/newsroom/"],
-      "nvidianews.nvidia.com": ["/news/"]
+      "nvidianews.nvidia.com": ["/news/"],
+      "www.bls.gov": ["/news.release/", "/bls/"],
+      "www.bea.gov": ["/news/"],
+      "www.ecb.europa.eu": ["/press/"],
+      "www.bis.org": ["/media-releases/", "/press/"]
     };
-    return (paths[parsed.hostname] || []).some(path => parsed.pathname.startsWith(path));
+    return (paths[parsed.hostname] || []).some(path => parsed.pathname.replace(/^[/]+/, "/").startsWith(path));
   } catch {
     return false;
   }
 }
 
 function visiblePoints(asset, forecast) {
+  const minute = horizonView(asset).minute;
   const last = asset.bars.at(-1)?.[0];
-  let result = range === "1D" && asset.kind === "stock" && asset.intraday.length ?
-    [...asset.intraday] : asset.bars.filter((point) => point[0] >= last - ({ "1D": 1, "1W": 7, "1M": 30 })[range] * day);
-  if (asset.kind === "stock" && range === "1D" && result.length < 2) result = asset.bars.slice(-2);
-  if (asset.kind === "crypto" && asset.quote && asset.fresh && asset.quote.time > last) {
+  const recentMinutes = asset.minuteChart || [];
+  const hours = ({ "1H": 1, "2H": 2, "4H": 4 })[range] || 1;
+  const regularRange = ({ "1D": 1, "1W": 7, "1M": 30 })[range] || 1;
+  let result = minute ? recentMinutes.filter(([at]) => at >= recentMinutes.at(-1)[0] - hours * 3_600_000) :
+    (regularRange === 1 && asset.kind === "stock" && asset.intraday.length ?
+    [...asset.intraday] : asset.bars.filter((point) => point[0] >= last - regularRange * day));
+  if (asset.kind === "stock" && regularRange === 1 && result.length < 2) result = asset.bars.slice(-2);
+  if (!minute && asset.kind === "crypto" && asset.quote && asset.fresh && asset.quote.time > last) {
     result.push([asset.quote.time, asset.quote.price]);
   }
   if (forecast) {
@@ -772,7 +836,7 @@ function prepareCharts(asset) {
       tip.textContent = `${Number.isFinite(forecast.estimate) ? "Estimate" : "Reference"} ${money(forecast.estimate ?? forecast.price)} · ${confidence(forecast)}`;
     } else {
       const [at, price] = data[active];
-      tip.textContent = `${range === "1D" ? clock.format(at) : timestamp.format(at)} · ${money(price)}`;
+      tip.textContent = `${range === "1D" || horizonView(asset).minute ? clock.format(at) : timestamp.format(at)} · ${money(price)}`;
     }
     tip.hidden = false;
     tip.style.left = `${Math.max(0, Math.min(x - tip.offsetWidth / 2, frame.clientWidth - tip.offsetWidth))}px`;
@@ -892,7 +956,7 @@ function mainChart(canvas, data, active, forecast) {
   const sections = width < 430 ? (forecast ? 2 : 4) : (forecast ? 3 : 5);
   for (let i = 0; i <= sections; i++) {
     const at = start + windowSize * i / sections;
-    const label = (range === "1D" ? axisTime : monthDay).format(at);
+    const label = (range === "1D" || range.endsWith("H") ? axisTime : monthDay).format(at);
     context.textAlign = i === 0 ? "left" : i === sections ? "right" : "center";
     context.fillText(label, xFor(at), height - 9);
   }
@@ -902,7 +966,7 @@ function mainChart(canvas, data, active, forecast) {
     context.fillStyle = "#667187";
     context.textAlign = "right";
     const sameDay = new Date(forecast.target).toDateString() === new Date(data.at(-1)[0]).toDateString();
-    const targetLabel = sameDay && range === "1D" ?
+    const targetLabel = sameDay && (range === "1D" || range.endsWith("H")) ?
       clock.format(forecast.target) : monthDay.format(forecast.target);
     context.fillText(targetLabel, x1, height - 9);
     points.push(marker);
@@ -981,8 +1045,11 @@ function renderTrainingProgress() {
   };
   byId("batch-stage").textContent = labels[phase] || labels.idle;
   byId("batch-count").textContent = progress?.total ? `${progress.completed} of ${progress.total} horizons` : "—";
+  byId("batch-trained").textContent = (progress?.trained || 0).toLocaleString();
+  byId("batch-scored").textContent = (progress?.scored || 0).toLocaleString();
+  byId("batch-skipped").textContent = (progress?.skipped || 0).toLocaleString();
   byId("batch-timing").textContent = progress?.total ?
-    `${progress.examples.toLocaleString()} windows · ${(progress.scored || 0).toLocaleString()} scored · ${((progress.elapsed || 0) / 1000).toFixed(1)} s` : "";
+    `${progress.examples.toLocaleString()} trial windows · ${((progress.elapsed || 0) / 1000).toFixed(1)} s` : "";
   byId("batch-progress").max = progress?.total || 1;
   byId("batch-progress").value = progress?.completed || 0;
   const error = value => Number.isFinite(value) ? value.toFixed(3) : "—";
@@ -996,8 +1063,8 @@ function renderTrainingProgress() {
   byId("batch-activity").hidden = !progress?.activity?.length;
   byId("batch-runs").innerHTML = (progress?.activity || []).map(run =>
     `<div class="training-market"><strong>${escapeText(run.market)} · ${escapeText(run.horizon)}</strong>
-      <span>${run.examples ? `${run.examples} windows` : run.done ? "No new windows" : "Preparing"}</span>
-      <span>${run.scored ? error(run.error) : run.done ? "—" : "Training"}</span></div>`).join("");
+      <span>${run.trained ? `${run.trained.toLocaleString()} charts learned · ${run.scored} scored` : readinessLabel(run.status)}</span>
+      <span>${run.scored ? error(run.error) : "—"}</span></div>`).join("");
 }
 
 function trainingIsActive(progress) {
@@ -1111,9 +1178,9 @@ function drawTrainingTrace(canvas, traceData) {
   context.fillText("Latest scored windows", end, height - 7);
 }
 
-async function batchRequest(start) {
-  if (native) return JSON.parse(start ? native.train() : native.trainingProgress());
-  const response = await fetch(start ? "api/train" : "api/training-progress", {
+async function batchRequest(start, rebuild = false) {
+  if (native) return JSON.parse(start ? (rebuild ? native.replayHistory() : native.train()) : native.trainingProgress());
+  const response = await fetch(start ? (rebuild ? "api/train?rebuild=1" : "api/train") : "api/training-progress", {
     method: start ? "POST" : "GET", cache: "no-store",
     headers: start ? { "Content-Type": "application/json" } : undefined
   });
@@ -1148,12 +1215,12 @@ function scheduleTrainingPoll(delay = 0) {
   }, delay);
 }
 
-async function startTraining() {
-  if (progressRequest) return;
+async function startTraining(rebuild = false) {
+  if (progressRequest || trainingIsActive(trainingProgress)) return;
   progressRequest = true;
   showBatch({ phase: "preparing" });
   try {
-    showBatch(await batchRequest(true));
+    showBatch(await batchRequest(true, rebuild));
   } catch {
     showBatch({ phase: "failed" });
     showToast("Couldn’t start training. Try again.");
@@ -1163,15 +1230,18 @@ async function startTraining() {
   }
 }
 
-async function api(operation) {
+async function api(operation, symbol = "") {
   if (native) {
     if (operation === "refresh") return JSON.parse(native.refresh());
     if (operation === "quotes") return JSON.parse(native.pollQuotes());
     if (operation === "news") return JSON.parse(native.refreshNews());
+    if (operation === "minutes") return JSON.parse(native.refreshMinutes(symbol));
     return JSON.parse(native.snapshot(mode === "demo"));
   }
   const snapshot = operation === "snapshot";
-  const response = await fetch(snapshot ? `api/state?mode=${mode}` : `api/${operation}`, {
+  const endpoint = snapshot ? `api/state?mode=${mode}` :
+    operation === "minutes" && symbol ? `api/minutes?${encodeURIComponent(symbol)}` : `api/${operation}`;
+  const response = await fetch(endpoint, {
     method: snapshot ? "GET" : "POST",
     cache: "no-store"
   });
@@ -1179,17 +1249,19 @@ async function api(operation) {
   return response.json();
 }
 
-async function load(operation = "snapshot", quiet = false) {
+async function load(operation = "snapshot", quiet = false, symbol = "") {
   const request = ++version;
   clearTimeout(poll);
   try {
-    if (!connected && (operation === "refresh" || operation === "quotes" || operation === "news")) operation = "snapshot";
-    const next = await api(operation);
+    if (!connected && operation !== "snapshot") operation = "snapshot";
+    const next = await api(operation, symbol);
     if (request !== version || next.mode !== mode) return;
     unreachable = false;
     state = next;
     render();
-    if (next.refreshing || next.training || next.newsRefreshing) poll = setTimeout(() => load("snapshot", true), 1200);
+    if (next.refreshing || next.training || next.newsRefreshing || next.minuteRefreshing) {
+      poll = setTimeout(() => load("snapshot", true), next.minuteRefreshing ? 650 : 1200);
+    }
   } catch (error) {
     if (request !== version) return;
     if (!native && connected) unreachable = true;
@@ -1204,9 +1276,17 @@ function selectAsset(symbol) {
   if (!market(symbol)) return;
   selected = symbol;
   remember("asset", symbol);
-  range = "1D";
+  range = horizonView(market(symbol)).minute ? "1H" : "1D";
   if (route !== "overview") location.hash = "overview";
   else render();
+  refreshMinuteChart();
+}
+
+function refreshMinuteChart() {
+  const asset = market(selected);
+  if (route !== "overview" || document.hidden || !asset || !horizonView(asset).minute) return;
+  if (mode === "live" && connected) load("minutes", true, selected);
+  else if (mode === "demo") load("snapshot", true);
 }
 
 async function importBrowserTraining(file) {
@@ -1275,7 +1355,11 @@ document.addEventListener("click", (event) => {
       selectMode(button.dataset.mode);
       break;
     case "refresh":
-      load(mode === "live" ? "refresh" : "snapshot");
+      if (mode === "live" && route === "overview" && market(selected) && horizonView(market(selected)).minute) {
+        load("minutes", false, selected);
+      } else {
+        load(mode === "live" ? "refresh" : "snapshot");
+      }
       showToast(mode === "demo" ? "Sample workspace refreshed" : connected ? "Checking the market feeds" : "Offline. Showing cached data.");
       break;
     case "range":
@@ -1288,8 +1372,10 @@ document.addEventListener("click", (event) => {
       const choice = asset && horizonChoices(asset).find((item) => item.id === button.dataset.horizon);
       if (!choice) break;
       chosenHorizons[asset.kind] = choice.id;
+      range = choice.minute ? "1H" : "1D";
       remember(`horizon-${asset.kind}`, choice.id);
       render();
+      refreshMinuteChart();
       screen.querySelector('[data-action="horizon"][aria-pressed="true"]')?.focus({ preventScroll: true });
       break;
     }
@@ -1325,6 +1411,15 @@ document.addEventListener("click", (event) => {
     case "train":
       if (mode === "live") startTraining();
       break;
+    case "replay-history":
+      if (mode === "live") startTraining(true);
+      break;
+    case "sync-training":
+      if (mode === "live" && connected) {
+        api("minutes").catch(() => {});
+        load("refresh");
+      }
+      break;
     case "continuous":
       if (!native) break;
       native.setContinuousTraining(!native.continuousTraining());
@@ -1359,6 +1454,7 @@ document.addEventListener("change", (event) => {
   else if (id === "model-horizon") modelHorizon = value;
   else if (id === "outcome-filter") outcomeFilter = event.target.value;
   else if (id === "news-filter") newsFilter = event.target.value;
+  else if (id === "news-source") newsSource = value;
   else if (id === "market-kind" && ["all", "stock", "crypto"].includes(value)) {
     marketKind = value;
     remember("market-kind", value);
@@ -1394,6 +1490,7 @@ document.addEventListener("keydown", (event) => {
 window.addEventListener("hashchange", () => {
   route = resolveRoute();
   render();
+  refreshMinuteChart();
   window.scrollTo(0, 0);
 });
 
@@ -1403,6 +1500,10 @@ window.addEventListener("online", updateConnection);
 window.addEventListener("offline", updateConnection);
 screen.addEventListener("toggle", (event) => {
   if (event.target.id === "confidence-details") explanationOpen = event.target.open;
+  if (event.target.id.startsWith("training-") || event.target.id === "batch-activity") {
+    if (event.target.open) openedDetails.add(event.target.id);
+    else openedDetails.delete(event.target.id);
+  }
 }, true);
 
 document.addEventListener("visibilitychange", () => {
@@ -1415,6 +1516,16 @@ document.addEventListener("visibilitychange", () => {
 setInterval(() => {
   if (!document.hidden && mode === "live") load(connected ? "quotes" : "snapshot", true);
 }, 60_000);
+
+setInterval(refreshMinuteChart, 20_000);
+setInterval(() => {
+  if (document.hidden || route !== "overview") return;
+  const countdown = screen.querySelector("[data-countdown]");
+  if (!countdown) return;
+  const target = Number(countdown.dataset.countdown);
+  if (target <= Date.now()) render();
+  else countdown.textContent = forecastRemaining(target);
+}, 1000);
 
 setInterval(() => {
   if (document.hidden || !native || (route !== "model" && route !== "settings")) return;

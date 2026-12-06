@@ -14,7 +14,7 @@ final class TrainingProgress {
     private final List<Run> runs = new ArrayList<>();
     private String phase;
     private long ended;
-    private int completed, examples, scored;
+    private int completed, examples, scored, trained, skipped;
     private double modelError, legacyError, baselineError;
     private Run current;
     private Trial trial;
@@ -29,6 +29,24 @@ final class TrainingProgress {
         phase = "replaying";
         current = new Run(market.name(), horizon.label);
         runs.add(current);
+    }
+
+    synchronized void trained(int count) {
+        trained += count;
+        current.trained += count;
+    }
+
+    synchronized void skipped() {
+        skipped++;
+        current.skipped++;
+    }
+
+    synchronized int currentLessons() {
+        return current.trained;
+    }
+
+    synchronized int lessons() {
+        return trained;
     }
 
     synchronized void guess(ReplaySeries series, int reference, long target, double up, int news) {
@@ -59,8 +77,9 @@ final class TrainingProgress {
         return new double[] {modelError / scored, legacyError / scored, baselineError / scored};
     }
 
-    synchronized void completedHorizon() {
+    synchronized void completedHorizon(String status) {
         current.done = true;
+        current.status = status;
         completed++;
     }
 
@@ -82,6 +101,7 @@ final class TrainingProgress {
         return new JSONObject().put("started", started).put("phase", phase).put("elapsed", elapsed)
             .put("market", current == null ? "" : current.market).put("horizon", current == null ? "" : current.horizon)
             .put("completed", completed).put("total", total).put("examples", examples).put("scored", scored)
+            .put("trained", trained).put("skipped", skipped)
             .put("meanError", scored == 0 ? JSONObject.NULL : modelError / scored)
             .put("legacyError", scored == 0 ? JSONObject.NULL : legacyError / scored)
             .put("baselineError", scored == 0 ? JSONObject.NULL : baselineError / scored)
@@ -91,7 +111,8 @@ final class TrainingProgress {
 
     private static final class Run {
         final String market, horizon;
-        int examples, scored;
+        int examples, scored, trained, skipped;
+        String status = "running";
         double error;
         boolean done;
 
@@ -103,6 +124,7 @@ final class TrainingProgress {
         JSONObject json() throws JSONException {
             return new JSONObject().put("market", market).put("horizon", horizon)
                 .put("examples", examples).put("scored", scored).put("done", done)
+                .put("trained", trained).put("skipped", skipped).put("status", status)
                 .put("error", scored == 0 ? JSONObject.NULL : error / scored);
         }
     }

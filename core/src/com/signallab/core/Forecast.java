@@ -1,6 +1,7 @@
 package com.signallab.core;
 
 import com.signallab.core.Market.Bar;
+import java.util.Arrays;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -90,8 +91,13 @@ final class Forecast {
     static Forecast read(JSONObject data) throws JSONException {
         double[] features = LearningModel.vector(data.getJSONArray("features"));
         double[] drivers = LearningModel.vector(data.getJSONArray("drivers"));
-        if (drivers.length != LearningModel.SIGNALS.length || features.length != drivers.length + 1) {
+        if (features.length != drivers.length + 1 ||
+            (features.length != LearningModel.EVENT && features.length != LearningModel.EVENT + 1)) {
             throw new JSONException("Unsupported forecast dimensions");
+        }
+        if (features.length == LearningModel.EVENT) {
+            features = Arrays.copyOf(features, LearningModel.EVENT + 1);
+            drivers = Arrays.copyOf(drivers, LearningModel.SIGNALS.length);
         }
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
@@ -113,8 +119,8 @@ final class Forecast {
                  ForecastComparison.Preference preference) {
             this(model.newsProbability(features, model.newsScore.influence(horizon)), model.confidenceWeight(horizon),
                 model.validation.total, model.resolved.total,
-                Math.abs(features[LearningModel.NEWS]) >= 0.02 ? model.calibrate(model.priceProbability(features), horizon) : Double.NaN,
-                Math.abs(features[LearningModel.NEWS]) >= 0.02 ? model.calibrate(model.newsProbability(features, 1), horizon) : Double.NaN,
+                LearningModel.hasNews(features) ? model.calibrate(model.priceProbability(features), horizon) : Double.NaN,
+                LearningModel.hasNews(features) ? model.calibrate(model.newsProbability(features, 1), horizon) : Double.NaN,
                 model.newsScore.influence(horizon), candidate == null ? Double.NaN : candidate.guess(features).probability,
                 preference.weight, preference.method.name(), model.calibrate(model.priceProbability(features), horizon),
                 candidate == null ? Double.NaN : candidate.baseRate());

@@ -9,10 +9,16 @@ final class ReplaySeries {
     private final double[][] technical;
     private final int[] consecutive;
     private final int[] featureWindow;
+    private final boolean minute;
 
     ReplaySeries(boolean crypto, List<Bar> bars, NewsTimeline timeline) {
+        this(crypto, false, bars, timeline);
+    }
+
+    ReplaySeries(boolean crypto, boolean minute, List<Bar> bars, NewsTimeline timeline) {
         this.bars = bars;
         this.timeline = timeline;
+        this.minute = minute;
         technical = new double[bars.size()][];
         consecutive = new int[bars.size()];
         featureWindow = new int[bars.size()];
@@ -22,7 +28,7 @@ final class ReplaySeries {
         }
         for (int i = 1; i < bars.size(); i++) {
             long previous = bars.get(i - 1).at;
-            long expected = crypto ? previous + Market.HOUR : Sessions.nextClose(previous);
+            long expected = crypto ? previous + (minute ? Market.MINUTE : Market.HOUR) : Sessions.nextClose(previous);
             Bar bar = bars.get(i);
             // A discontinuity at an equity open can be an unadjusted corporate action.
             double gap = crypto ? 0 : Math.abs(Math.log(bar.open / bars.get(i - 1).close));
@@ -40,12 +46,17 @@ final class ReplaySeries {
     double[] inputs(int reference, NewsTimeline.Signal news) {
         double[] features = technicalAt(reference).clone();
         features[LearningModel.NEWS] = news.value;
+        features[LearningModel.EVENT] = news.event;
         return features;
     }
 
     double[] technicalAt(int reference) {
-        if (technical[reference] == null) technical[reference] = LearningModel.inputs(bars, reference, 0);
+        if (technical[reference] == null) technical[reference] = LearningModel.inputs(bars, reference, 0, minute);
         return technical[reference];
+    }
+
+    boolean continuousAtEnd() {
+        return bars.size() > LearningModel.WARMUP && featureWindow[bars.size() - 1] >= 29;
     }
 
     int atOrAfter(long time) {

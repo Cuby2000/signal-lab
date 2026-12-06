@@ -83,12 +83,16 @@ public final class Preview {
                 liveOpened.set(true);
                 engine.pollQuotes();
                 json(exchange, engine.snapshot(false));
+            } else if (path.equals("/api/minutes") && method.equals("POST")) {
+                String symbol = exchange.getRequestURI().getQuery();
+                engine.refreshMinutes(symbol);
+                json(exchange, engine.snapshot(false));
             } else if (path.equals("/api/news") && method.equals("POST")) {
                 liveOpened.set(true);
                 engine.refreshNews(true);
                 json(exchange, engine.snapshot(false));
             } else if (path.equals("/api/train") && method.equals("POST")) {
-                engine.trainCached(true);
+                engine.trainCached(true, "rebuild=1".equals(exchange.getRequestURI().getQuery()));
                 json(exchange, engine.trainingProgress());
             } else if (path.equals("/api/training-progress") && method.equals("GET")) {
                 json(exchange, engine.trainingProgress());

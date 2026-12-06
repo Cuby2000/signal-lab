@@ -13,6 +13,8 @@ final class HistoricalTraining {
     private int passes;
     private long lastAt;
     private int lastCount;
+    private int lastLessons;
+    private int archiveRevision;
     private boolean rebuild;
     private WalkForward walk;
     private WalkForward published;
@@ -25,7 +27,16 @@ final class HistoricalTraining {
     }
 
     void archiveChanged() {
+        archiveRevision++;
+        restart();
+    }
+
+    void restart() {
         rebuild = true;
+    }
+
+    boolean sameArchive(HistoricalTraining other) {
+        return archiveRevision == other.archiveRevision;
     }
 
     boolean needed(List<Bar> bars, Horizon horizon) {
@@ -36,7 +47,7 @@ final class HistoricalTraining {
 
     private boolean olderCoverage(List<Bar> bars, Horizon horizon) {
         return walk != null && walk.caughtUp && bars.get(0).at < walk.oldest
-            - (horizon.crypto ? 96 * Market.HOUR : 90 * Market.DAY);
+            - (horizon.minute ? 4 * Market.HOUR : horizon.crypto ? 96 * Market.HOUR : 90 * Market.DAY);
     }
 
     int replay(Horizon horizon, ReplaySeries series, long now, TrainingProgress batch) throws JSONException {
@@ -53,10 +64,12 @@ final class HistoricalTraining {
         int count = 0;
         while (reference + horizon.bars <= limit && count < BATCH_SIZE) {
             if (!series.hasTarget(reference, horizon, limit)) {
+                walk.skipped++;
+                batch.skipped();
                 reference++;
                 continue;
             }
-            learned = learnThrough(series, horizon, learned, reference);
+            learned = learnThrough(series, horizon, learned, reference, batch);
             Bar anchor = series.bars.get(reference);
             NewsTimeline.Signal news = series.newsAt(reference, horizon);
             double[] features = series.inputs(reference, news);
@@ -73,12 +86,12 @@ final class HistoricalTraining {
                 boolean up = close.close > anchor.close;
                 if (evaluate) {
                     walk.comparison.add(anchor.at, close.at, guess.probability, legacy, baseline, up);
-                    if (Math.abs(news.value) >= 0.02) walk.news.add(legacy, withNews, up);
+                    if (LearningModel.hasNews(features)) walk.news.add(legacy, withNews, up);
                 }
                 walk.adaptive.score(guess, up);
                 walk.legacy.learnTrial(features, anchor, close, legacy);
             }
-            learned = learnThrough(series, horizon, learned, target);
+            learned = learnThrough(series, horizon, learned, target, batch);
             walk.cursor = close.at;
             walk.trials++;
             reference = target;
@@ -90,6 +103,7 @@ final class HistoricalTraining {
             walk.cursor = Math.max(walk.cursor, series.bars.get(reference).at);
             if (!walk.caughtUp && walk.trials > 0) passes++;
             walk.caughtUp = true;
+            walk.tailReady = series.continuousAtEnd();
             walk.checkedAt = series.bars.get(limit).at;
         }
         if (walk.adaptive.lessons >= WARMUP_CHECKS && (complete || published == null)) {
@@ -101,8 +115,9 @@ final class HistoricalTraining {
         return count;
     }
 
-    private int learnThrough(ReplaySeries series, Horizon horizon, int reference, int through) {
+    private int learnThrough(ReplaySeries series, Horizon horizon, int reference, int through, TrainingProgress batch) {
         double importance = 1.0 / horizon.bars;
+        int count = 0;
         for (; reference + horizon.bars <= through; reference++) {
             Bar anchor = series.bars.get(reference);
             walk.learnedThrough = anchor.at;
@@ -110,8 +125,33 @@ final class HistoricalTraining {
             Bar close = series.bars.get(reference + horizon.bars);
             if (close.close == anchor.close) continue;
             walk.adaptive.learn(series.technicalAt(reference), close.close > anchor.close, importance);
+            walk.lastUsed = anchor.at;
+            count++;
         }
+        batch.trained(count);
         return reference;
+    }
+
+    void finishedBatch(int windows, int lessons) {
+        lastCount = windows;
+        lastLessons = lessons;
+    }
+
+    JSONObject coverage(List<Bar> bars, Horizon horizon) throws JSONException {
+        return new JSONObject().put("candles", bars.size())
+            .put("earliest", bars.isEmpty() ? 0 : bars.get(0).at)
+            .put("latest", bars.isEmpty() ? 0 : bars.get(bars.size() - 1).at)
+            .put("trainedThrough", walk == null ? 0 : walk.lastUsed)
+            .put("skipped", walk == null ? 0 : walk.skipped)
+            .put("status", status(bars, horizon));
+    }
+
+    String status(List<Bar> bars, Horizon horizon) {
+        if (bars.size() <= LearningModel.WARMUP + horizon.bars) return "insufficient";
+        if (needed(bars, horizon)) return "ready";
+        if (walk.trials == 0 || !walk.tailReady) return "gaps";
+        if (walk.adaptive.lessons == 0) return "flat";
+        return "caught-up";
     }
 
     AdaptiveModel model() {
@@ -139,11 +179,12 @@ final class HistoricalTraining {
 
     private JSONObject counters() throws JSONException {
         return new JSONObject().put("examples", examples).put("passes", passes)
-            .put("lastAt", lastAt).put("lastCount", lastCount);
+            .put("lastAt", lastAt).put("lastCount", lastCount).put("lastLessons", lastLessons);
     }
 
     JSONObject json() throws JSONException {
-        JSONObject data = counters().put("rebuild", rebuild).put("previousNews", previousNews.json());
+        JSONObject data = counters().put("rebuild", rebuild).put("archiveRevision", archiveRevision)
+            .put("previousNews", previousNews.json());
         if (walk != null) data.put("walkForward", walk.json());
         if (published != null) {
             if (walk == published) data.put("publishedCurrent", true);
@@ -158,7 +199,9 @@ final class HistoricalTraining {
         passes = data.optInt("passes");
         lastAt = data.optLong("lastAt");
         lastCount = data.optInt("lastCount");
+        lastLessons = data.optInt("lastLessons");
         rebuild = data.optBoolean("rebuild");
+        archiveRevision = data.optInt("archiveRevision");
         walk = WalkForward.read(data.optJSONObject("walkForward"));
         published = data.optBoolean("publishedCurrent") ? walk : WalkForward.read(data.optJSONObject("published"));
         previousNews.read(data.has("previousNews") ? data.optJSONObject("previousNews") : data.optJSONObject("completedNews"));
@@ -170,13 +213,14 @@ final class HistoricalTraining {
         LearningModel legacy = new LearningModel();
         final ForecastComparison comparison = new ForecastComparison();
         final NewsScore news = new NewsScore();
-        long oldest, cursor, learnedThrough, checkedAt;
-        int trials;
-        boolean caughtUp;
+        long oldest, cursor, learnedThrough, checkedAt, lastUsed;
+        int trials, skipped;
+        boolean caughtUp, tailReady;
 
         JSONObject json() throws JSONException {
             return new JSONObject().put("oldest", oldest).put("cursor", cursor).put("learnedThrough", learnedThrough)
-                .put("checkedAt", checkedAt).put("trials", trials).put("caughtUp", caughtUp)
+                .put("checkedAt", checkedAt).put("lastUsed", lastUsed).put("trials", trials).put("skipped", skipped)
+                .put("caughtUp", caughtUp).put("tailReady", tailReady)
                 .put("adaptive", adaptive.json()).put("legacy", legacy.json())
                 .put("comparison", comparison.json()).put("news", news.json());
         }
@@ -192,8 +236,11 @@ final class HistoricalTraining {
             state.cursor = data.getLong("cursor");
             state.learnedThrough = data.getLong("learnedThrough");
             state.checkedAt = data.getLong("checkedAt");
+            state.lastUsed = data.optLong("lastUsed", state.adaptive.lessons > 0 ? state.learnedThrough : 0);
             state.trials = data.getInt("trials");
+            state.skipped = data.optInt("skipped");
             state.caughtUp = data.getBoolean("caughtUp");
+            state.tailReady = data.optBoolean("tailReady", true);
             return state;
         }
     }

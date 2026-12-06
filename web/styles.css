@@ -423,6 +423,17 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
 #batch-chart { height: 130px; }
 .batch-plot-head span { color: var(--muted); font-size: 11px; font-weight: 800; }
 .batch-note { font-size: 10px; line-height: 1.5; color: var(--muted); }
+.training-live-counts {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px;
+}
+.training-live-counts div { padding: 7px 8px; background: #f3efff; border-radius: 7px; }
+.training-live-counts strong, .training-live-counts span { display: block; }
+.training-live-counts strong { color: var(--accent-deep); font-size: 19px; font-variant-numeric: tabular-nums; }
+.training-live-counts span, .training-readiness p { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.training-readiness { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; }
+.training-readiness > div { display: flex; flex-wrap: wrap; gap: 7px; flex-shrink: 0; max-width: 49%; }
+.training-readiness .text-button { white-space: normal; text-align: left; }
+.readiness-status { font-weight: 750; color: #655383; text-align: right; }
 .batch-lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .batch-lanes > div { padding: 7px; border-radius: 7px; background: #f5f2fb; }
 .batch-lanes span { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--muted); }
@@ -482,6 +493,8 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
   display: grid; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #efedf5; font-size: 11px;
 }
 .reaction-row { grid-template-columns: minmax(0, 1fr) minmax(60px, .28fr) minmax(60px, .28fr); }
+.reaction-minutes { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(47px, .28fr)); }
+.reaction-minutes > span { text-align: right; }
 .reaction-row strong { display: block; font-weight: 800; font-size: 11px; line-height: 1.45; }
 .reaction-row small { display: block; color: var(--muted); font-size: 9px; margin-top: 3px; }
 .news-evidence-row { grid-template-columns: 1fr .9fr .9fr 1fr 1.1fr; }
