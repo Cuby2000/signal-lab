@@ -15,6 +15,7 @@ import org.json.JSONObject;
 
 public final class ForecastEngine {
     private static final int STATE_VERSION = 1;
+    public static final int MAX_TRAINING_FILE_BYTES = TrainingArchive.MAX_FILE_BYTES;
 
     public interface Store {
         String read() throws IOException;
@@ -24,15 +25,19 @@ public final class ForecastEngine {
     private final Store store;
     private final MarketFeeds feeds = new MarketFeeds();
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
+    private final ExecutorService trainer = Executors.newSingleThreadExecutor();
     private final EnumMap<Market, InstrumentState> live = new EnumMap<>(Market.class);
     private final EnumMap<Market, InstrumentState> sample = new EnumMap<>(Market.class);
     private CompletableFuture<Void> active;
+    private CompletableFuture<Void> training;
     private long lastAttempt;
     private long lastQuotePoll;
     private long demoAt;
     private long stateRevision;
+    private long lastTrainingAttempt;
     private boolean stateReadable = true;
     private String notice = "";
+    private String trainingNote = "";
 
     public ForecastEngine(Store store) {
         this.store = store;
@@ -58,7 +63,64 @@ public final class ForecastEngine {
         stateRevision++;
         stateReadable = true;
         notice = "";
+        trainingNote = "";
         lastQuotePoll = 0;
+    }
+
+    public synchronized String exportTrainingData() throws IOException, JSONException {
+        if (!stateReadable) throw new IOException("Saved training data is unavailable");
+        return TrainingArchive.export(live);
+    }
+
+    public synchronized void importTrainingData(String contents) throws IOException, JSONException {
+        if (!stateReadable) throw new IOException("Restore saved learning before importing data");
+        EnumMap<Market, List<Bar>> imported = TrainingArchive.parse(contents, System.currentTimeMillis());
+        EnumMap<Market, InstrumentState> next = new EnumMap<>(live);
+        for (Market market : imported.keySet()) {
+            InstrumentState copy = InstrumentState.read(market, live.get(market).json());
+            copy.importTraining(imported.get(market));
+            next.put(market, copy);
+        }
+        store.write(encodeState(next));
+        live.putAll(next);
+        trainingNote = "Historical candles imported.";
+    }
+
+    public synchronized CompletableFuture<Void> trainCached(boolean manual) {
+        if (!stateReadable) return CompletableFuture.completedFuture(null);
+        if (training != null && !training.isDone()) return training;
+        long now = System.currentTimeMillis();
+        if (!manual && now >= lastTrainingAttempt && now - lastTrainingAttempt < 60_000) {
+            return CompletableFuture.completedFuture(null);
+        }
+        lastTrainingAttempt = now;
+        long revision = stateRevision;
+        trainingNote = "";
+        training = CompletableFuture.runAsync(() -> replay(revision), trainer);
+        return training;
+    }
+
+    private synchronized void replay(long revision) {
+        if (revision != stateRevision) return;
+        try {
+            int examples = 0;
+            long now = System.currentTimeMillis();
+            EnumMap<Market, InstrumentState> next = new EnumMap<>(Market.class);
+            for (Market market : Market.values()) {
+                InstrumentState copy = InstrumentState.read(market, live.get(market).json());
+                examples += copy.training.replay(copy, now);
+                next.put(market, copy);
+            }
+            if (examples > 0) {
+                store.write(encodeState(next));
+                live.putAll(next);
+                trainingNote = "Last batch replayed " + examples + " older examples.";
+            } else {
+                trainingNote = "More consecutive historical candles are needed for replay.";
+            }
+        } catch (IOException | JSONException error) {
+            trainingNote = "The batch could not be saved. Previous learning is available.";
+        }
     }
 
     public synchronized CompletableFuture<Void> refresh(boolean manual) {
@@ -180,6 +242,8 @@ public final class ForecastEngine {
         }
         return new JSONObject().put("mode", demo ? "demo" : "live").put("now", now)
             .put("checkedAt", demo ? demoAt : lastAttempt).put("markets", markets)
+            .put("training", !demo && training != null && !training.isDone())
+            .put("trainingNote", demo ? "" : trainingNote)
             .put("refreshing", !demo && active != null && !active.isDone()).put("notice", demo ? "" : notice)
             .toString();
     }

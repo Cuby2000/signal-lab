@@ -19,9 +19,16 @@ Use **Settings → Learning backup → Export** to save a JSON copy outside the 
 - Crypto forecasts predict direction from the latest completed hourly candle to the candle four hours later. Equity forecasts compare the last completed U.S. regular-session close with the next regular-session close.
 - A logistic model learns initially from chronological price and volume history. Inputs include momentum, trend, relative strength, volume pressure, trading range, and recent headline sentiment. Historical training omits headlines because their point-in-time history is unavailable. The model filters price-prediction headlines from its current news inputs.
 - A forecast records its reference price, target time, probability, and input values. It is scored once against the exact target close. Correct and incorrect outcomes adjust weights. Flat closes and unavailable target prices are excluded from directional accuracy. The Model page shows the history, directional accuracy, and Brier score.
-- Confidence is a directional probability adjusted toward 50% using historical and observed performance. Values near 50% reflect limited evidence.
+- Confidence is a directional probability adjusted toward 50% using historical and observed performance. **Why?** on the forecast card shows the original signal estimate, the calibration applied when the forecast was issued, and the strongest contributing signals.
 - Coinbase Exchange provides crypto trades and candles. Nasdaq provides stock quotes and regular-session bars, with delays where applicable. Google News RSS provides recent headlines. Live mode refreshes quotes about once a minute while the dashboard is visible.
-- The Android app schedules checks about every 30 minutes with a network connection and stores the model and history on the device. Android battery management, Samsung sleep settings, and network availability affect timing. A force-stopped app must be opened again before Android runs its jobs.
+- The **Watchlist** can show stocks or crypto and sort by confidence, name, price movement, or random order. The connection indicator shows when cached data is in use.
+
+## Train with saved history
+
+- Use **Model → Train now** to replay a batch from saved price and volume, even while the phone is offline. The dashboard shows the saved candle count, examples replayed, completed passes, and recent batch sizes by market. Reusing old examples adjusts the model a little at a time without adding to forecast accuracy or historical validation counts.
+- Use **Settings → Scheduled training** to choose off, about 15 minutes, or about 30 minutes. Scheduled checks replay saved data and check market feeds when connected. A **Continuous training** session attempts a batch about every two minutes and can be stopped in Settings or from its Android notification. Android battery management, Samsung sleep settings, and foreground service time limits affect timing. Reopen Signal Lab after a force stop to resume scheduled training.
+- **Model → Download data** exports the historical candles as JSON. **Import data** merges a compatible file by market and candle close time. The archive keeps up to 3,000 hourly candles per crypto market and 900 daily closes per stock. Imported candles are used for historical replay. Live prices and forecast outcomes use the market feeds.
+- The data format is `{"format":"signal-lab-training","version":1,"markets":{"BTC":[[closeTimeMs,open,high,low,close,volume]]}}`. Use the market symbols from the watchlist. Crypto candle times are hourly closes in Unix milliseconds. Stock candle times correspond to U.S. regular-session closes. The complete learning backup under Settings also contains the model weights, forecast ledger, and replay progress.
 
 ## Build locally
 

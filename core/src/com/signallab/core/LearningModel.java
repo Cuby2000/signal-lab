@@ -84,11 +84,14 @@ final class LearningModel {
     }
 
     double calibrate(double probability) {
+        return 0.5 + (probability - 0.5) * confidenceWeight();
+    }
+
+    double confidenceWeight() {
         double count = validation.total + resolved.total * 2.0;
         double error = validation.error + resolved.error * 2.0;
         double skill = Math.max(0, 1 - (error + 3) / ((count + 12) * 0.25));
-        double trust = (0.26 + 0.74 * Math.sqrt(skill)) * count / (count + 14);
-        return 0.5 + (probability - 0.5) * trust;
+        return (0.26 + 0.74 * Math.sqrt(skill)) * count / (count + 14);
     }
 
     void learn(Forecast forecast, boolean up) {
@@ -97,9 +100,17 @@ final class LearningModel {
     }
 
     private void update(double[] features, double probability, boolean up) {
+        update(features, probability, up, 1.0);
+    }
+
+    void replay(double[] features, boolean up) {
+        update(features, raw(features), up, 0.08);
+    }
+
+    private void update(double[] features, double probability, boolean up, double rate) {
         double residual = (up ? 1 : 0) - probability;
         for (int i = 0; i < weights.length; i++) {
-            double gradient = residual * features[i] - 0.012 * weights[i];
+            double gradient = rate * (residual * features[i] - 0.012 * weights[i]);
             squaredGradient[i] += gradient * gradient;
             weights[i] += 0.65 * gradient / Math.sqrt(squaredGradient[i]);
         }

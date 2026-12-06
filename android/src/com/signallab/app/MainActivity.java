@@ -1,10 +1,16 @@
 package com.signallab.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
@@ -28,12 +34,24 @@ public final class MainActivity extends Activity {
     private static final String START = "https://" + HOST + "/index.html";
     private static final int EXPORT_LEARNING = 10;
     private static final int RESTORE_LEARNING = 11;
-    private static final int MAX_BACKUP_BYTES = 8 * 1024 * 1024;
+    private static final int EXPORT_TRAINING = 12;
+    private static final int IMPORT_TRAINING = 13;
+    private static final int TRAINING_NOTIFICATIONS = 14;
     private WebView page;
+    private boolean monitoringConnection;
+    private final ConnectivityManager.NetworkCallback connection = new ConnectivityManager.NetworkCallback() {
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            emit("signal-lab-connectivity");
+        }
+
+        @Override public void onLost(Network network) {
+            emit("signal-lab-connectivity");
+        }
+    };
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        if (AndroidRuntime.backgroundEnabled(this)) AndroidRuntime.schedule(this);
+        AndroidRuntime.schedule(this);
         page = new WebView(this);
         page.setBackgroundColor(0xfff6f7fb);
         WebSettings settings = page.getSettings();
@@ -46,6 +64,21 @@ public final class MainActivity extends Activity {
         page.addJavascriptInterface(new Bridge(), "SignalLabNative");
         setContentView(page);
         if (saved == null || page.restoreState(saved) == null) page.loadUrl(START);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(connection);
+        monitoringConnection = true;
+        emit("signal-lab-connectivity");
+    }
+
+    @Override protected void onStop() {
+        if (monitoringConnection) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(connection);
+            monitoringConnection = false;
+        }
+        super.onStop();
     }
 
     @Override public void onSaveInstanceState(Bundle out) {
@@ -63,46 +96,54 @@ public final class MainActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri file = data.getData();
         if (!"content".equals(file.getScheme())) return;
-        if (request == EXPORT_LEARNING) {
-            new Thread(() -> exportLearning(file), "learning-export").start();
+        if (request == EXPORT_LEARNING || request == EXPORT_TRAINING) {
+            new Thread(() -> exportData(file, request == EXPORT_TRAINING), "learning-export").start();
+        } else if (request == IMPORT_TRAINING) {
+            new Thread(() -> importData(file, true), "training-import").start();
         } else if (request == RESTORE_LEARNING) {
             new AlertDialog.Builder(this)
                 .setTitle("Restore saved learning?")
                 .setMessage("This replaces the current model and forecast history with the selected backup.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Restore", (dialog, button) ->
-                    new Thread(() -> restoreLearning(file), "learning-restore").start())
+                    new Thread(() -> importData(file, false), "learning-restore").start())
                 .show();
         }
     }
 
-    private void exportLearning(Uri file) {
+    private void exportData(Uri file, boolean training) {
         try {
-            byte[] backup = AndroidRuntime.engine(this).exportLearning().getBytes(StandardCharsets.UTF_8);
+            ForecastEngine engine = AndroidRuntime.engine(this);
+            String json = training ? engine.exportTrainingData() : engine.exportLearning();
             try (OutputStream output = getContentResolver().openOutputStream(file, "wt")) {
                 if (output == null) throw new IOException("Could not open backup destination");
-                output.write(backup);
+                output.write(json.getBytes(StandardCharsets.UTF_8));
             }
-            backupResult("Learning backup saved.", false);
+            backupResult(training ? "Training data saved." : "Learning backup saved.", false);
         } catch (IOException | JSONException | SecurityException error) {
-            backupResult("Could not save the learning backup.", false);
+            backupResult(training ? "Could not save training data." : "Could not save the learning backup.", false);
         }
     }
 
-    private void restoreLearning(Uri file) {
+    private void importData(Uri file, boolean training) {
         try (InputStream input = getContentResolver().openInputStream(file);
              ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
             if (input == null) throw new IOException("Could not open backup");
             byte[] buffer = new byte[8192];
             int read;
             while ((read = input.read(buffer)) != -1) {
-                if (bytes.size() + read > MAX_BACKUP_BYTES) throw new IOException("Backup exceeds size limit");
+                if (bytes.size() + read > ForecastEngine.MAX_TRAINING_FILE_BYTES) {
+                    throw new IOException("File exceeds size limit");
+                }
                 bytes.write(buffer, 0, read);
             }
-            AndroidRuntime.engine(this).restoreLearning(bytes.toString("UTF-8"));
-            backupResult("Learning restored.", true);
+            ForecastEngine engine = AndroidRuntime.engine(this);
+            if (training) engine.importTrainingData(bytes.toString("UTF-8"));
+            else engine.restoreLearning(bytes.toString("UTF-8"));
+            backupResult(training ? "Training candles added." : "Learning restored.", true);
         } catch (IOException | JSONException | SecurityException error) {
-            backupResult("Could not restore learning. Select a compatible Signal Lab backup.", false);
+            backupResult(training ? "Could not import the selected training file." :
+                "Could not restore learning. Select a compatible Signal Lab backup.", false);
         }
     }
 
@@ -110,18 +151,45 @@ public final class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (isDestroyed() || isFinishing()) return;
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            if (restored) page.evaluateJavascript("window.dispatchEvent(new Event('signal-lab-restored'))", null);
+            if (restored) emit("signal-lab-restored");
         });
     }
 
-    private void pickLearningFile(boolean export) {
+    private void emit(String event) {
+        runOnUiThread(() -> {
+            if (page != null && !isDestroyed() && !isFinishing()) {
+                page.evaluateJavascript("window.dispatchEvent(new Event('" + event + "'))", null);
+            }
+        });
+    }
+
+    private void pickLearningFile(int request) {
+        boolean export = request == EXPORT_LEARNING || request == EXPORT_TRAINING;
         Intent picker = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/json" : "*/*");
-        if (export) picker.putExtra(Intent.EXTRA_TITLE, "SignalLab-learning.json");
+        if (export) picker.putExtra(Intent.EXTRA_TITLE, request == EXPORT_TRAINING ?
+            "SignalLab-training.json" : "SignalLab-learning.json");
         try {
-            startActivityForResult(picker, export ? EXPORT_LEARNING : RESTORE_LEARNING);
+            startActivityForResult(picker, request);
         } catch (ActivityNotFoundException ignored) {
             backupResult("The Android file picker is unavailable.", false);
+        }
+    }
+
+    private void setContinuous(boolean enabled) {
+        Intent service = new Intent(this, TrainingService.class);
+        if (!enabled) {
+            stopService(service);
+            return;
+        }
+        try {
+            startForegroundService(service);
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, TRAINING_NOTIFICATIONS);
+            }
+        } catch (RuntimeException error) {
+            backupResult("Android could not start a continuous training session.", false);
         }
     }
 
@@ -180,25 +248,46 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface public String refresh() {
             ForecastEngine engine = AndroidRuntime.engine(MainActivity.this);
-            engine.refresh(true);
+            if (online()) engine.refresh(true);
             return snapshot(false);
         }
 
         @JavascriptInterface public String pollQuotes() {
-            AndroidRuntime.engine(MainActivity.this).pollQuotes();
+            if (online()) AndroidRuntime.engine(MainActivity.this).pollQuotes();
             return snapshot(false);
         }
 
-        @JavascriptInterface public boolean backgroundEnabled() {
-            return AndroidRuntime.backgroundEnabled(MainActivity.this);
+        @JavascriptInterface public boolean online() {
+            return AndroidRuntime.online(MainActivity.this);
         }
 
-        @JavascriptInterface public boolean setBackground(boolean enabled) {
-            return AndroidRuntime.setBackground(MainActivity.this, enabled);
+        @JavascriptInterface public int backgroundMinutes() {
+            return AndroidRuntime.backgroundMinutes(MainActivity.this);
+        }
+
+        @JavascriptInterface public int setBackgroundMinutes(int minutes) {
+            return AndroidRuntime.setBackgroundMinutes(MainActivity.this, minutes);
+        }
+
+        @JavascriptInterface public boolean continuousTraining() {
+            return TrainingService.running();
+        }
+
+        @JavascriptInterface public void setContinuousTraining(boolean enabled) {
+            runOnUiThread(() -> setContinuous(enabled));
+        }
+
+        @JavascriptInterface public String train() {
+            AndroidRuntime.engine(MainActivity.this).trainCached(true);
+            return snapshot(false);
         }
 
         @JavascriptInterface public void learningBackup(boolean export) {
-            runOnUiThread(() -> pickLearningFile(export));
+            runOnUiThread(() -> pickLearningFile(export ? EXPORT_LEARNING : RESTORE_LEARNING));
+        }
+
+        @JavascriptInterface public void trainingData(boolean export) {
+            runOnUiThread(() -> pickLearningFile(export ? EXPORT_TRAINING : IMPORT_TRAINING));
         }
 
         @JavascriptInterface public void openArticle(String article) {

@@ -6,3 +6,4 @@ dist/
 *.p12
 *.pfx
 SignalLab-learning*.json
+SignalLab-training*.json

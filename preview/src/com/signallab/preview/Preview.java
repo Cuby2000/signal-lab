@@ -4,6 +4,7 @@ import com.signallab.core.ForecastEngine;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -15,6 +16,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONException;
 
 public final class Preview {
     private final ForecastEngine engine;
@@ -67,7 +69,10 @@ public final class Preview {
         try {
             String path = exchange.getRequestURI().getPath();
             String method = exchange.getRequestMethod();
-            if (path.equals("/api/state") && method.equals("GET")) {
+            if (method.equals("POST") && (path.equals("/api/train") || path.equals("/api/training-data"))
+                && !"application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type"))) {
+                send(exchange, 415, "text/plain", "Training requests require JSON.".getBytes(StandardCharsets.UTF_8));
+            } else if (path.equals("/api/state") && method.equals("GET")) {
                 boolean demo = !"mode=live".equals(exchange.getRequestURI().getQuery());
                 json(exchange, engine.snapshot(demo));
             } else if (path.equals("/api/refresh") && method.equals("POST")) {
@@ -78,6 +83,14 @@ public final class Preview {
                 liveOpened.set(true);
                 engine.pollQuotes();
                 json(exchange, engine.snapshot(false));
+            } else if (path.equals("/api/train") && method.equals("POST")) {
+                engine.trainCached(true);
+                json(exchange, engine.snapshot(false));
+            } else if (path.equals("/api/training-data") && method.equals("GET")) {
+                exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=SignalLab-training.json");
+                json(exchange, engine.exportTrainingData());
+            } else if (path.equals("/api/training-data") && method.equals("POST")) {
+                importTraining(exchange);
             } else if (method.equals("GET") || method.equals("HEAD")) {
                 serveAsset(exchange, path);
             } else {
@@ -88,6 +101,24 @@ public final class Preview {
             send(exchange, 500, "application/json", "{\"error\":\"Workspace unavailable\"}".getBytes(StandardCharsets.UTF_8));
         } finally {
             exchange.close();
+        }
+    }
+
+    private void importTraining(HttpExchange exchange) throws IOException, JSONException {
+        try (InputStream stream = exchange.getRequestBody()) {
+            byte[] file = stream.readNBytes(ForecastEngine.MAX_TRAINING_FILE_BYTES + 1);
+            if (file.length > ForecastEngine.MAX_TRAINING_FILE_BYTES) {
+                send(exchange, 413, "text/plain", "The training file exceeds 8 MiB.".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            try {
+                engine.importTrainingData(new String(file, StandardCharsets.UTF_8));
+            } catch (JSONException invalid) {
+                send(exchange, 400, "text/plain", "The selected file is not a compatible training dataset."
+                    .getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            json(exchange, engine.snapshot(false));
         }
     }
 

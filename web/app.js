@@ -23,7 +23,12 @@ const escapeText = (value) => String(value ?? "").replace(/[&<>"']/g, (char) =>
 const icon = (name, cls = "") => `<span class="icon ${cls}" aria-hidden="true">${name}</span>`;
 const money = (price) => Number.isFinite(price) ? usd.format(price) : "—";
 const percent = (value) => `${Math.round(value * 100)}%`;
-const confidence = (forecast) => percent(Math.max(forecast.probability, 1 - forecast.probability));
+const confidenceValue = (forecast) => Math.max(forecast.probability, 1 - forecast.probability);
+const confidence = (forecast) => percent(confidenceValue(forecast));
+const sortOptions = {
+  confidence: "Highest confidence", low: "Lowest confidence", name: "Name A–Z",
+  gain: "Biggest gain", loss: "Biggest loss", random: "Random"
+};
 
 function stored(key, fallback) {
   try {
@@ -53,10 +58,31 @@ let route = resolveRoute();
 let modelFilter = "all";
 let outcomeFilter = "all";
 let newsFilter = selected;
+let marketKind = stored("market-kind", "all");
+if (!["all", "stock", "crypto"].includes(marketKind)) marketKind = "all";
+let marketOrder = stored("market-order", "confidence");
+if (!Object.hasOwn(sortOptions, marketOrder)) marketOrder = "confidence";
+let randomOrder = shuffledSymbols();
 let poll = 0;
 let toastTimer;
 let version = 0;
 let chartObserver;
+let explanationOpen = false;
+let connected = networkOnline();
+let unreachable = false;
+
+function networkOnline() {
+  return native?.online ? native.online() : navigator.onLine;
+}
+
+function shuffledSymbols() {
+  const order = [...symbols];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+}
 
 function resolveRoute() {
   const value = location.hash.slice(1);
@@ -96,7 +122,9 @@ function syncHeader() {
   byId("page-title").textContent = title;
   byId("page-description").textContent = description;
   byId("mode-label").textContent = mode === "demo" ? "Sample data" : "Live feeds";
-  byId("mode-button").querySelector(".mode-dot").classList.toggle("live", mode === "live");
+  const modeDot = byId("mode-button").querySelector(".mode-dot");
+  modeDot.classList.toggle("live", mode === "live" && connected && !unreachable);
+  modeDot.classList.toggle("offline", mode === "live" && (!connected || unreachable));
   for (const option of byId("mode-menu").querySelectorAll("[data-mode]")) {
     option.setAttribute("aria-pressed", String(option.dataset.mode === mode));
   }
@@ -107,10 +135,18 @@ function syncHeader() {
   const busy = state?.refreshing === true;
   byId("refresh-button").setAttribute("aria-busy", String(busy));
   byId("refresh-button").disabled = busy;
-  const background = native ? native.backgroundEnabled() : false;
+  const background = native?.backgroundMinutes?.() || 0;
+  const continuous = native?.continuousTraining?.() === true;
   byId("side-title").textContent = mode === "demo" ? "Sample workspace" : native ? "On-device model" : "Forecasting model";
   byId("side-description").textContent = mode === "demo" ? "Simulated markets" :
-    native ? (background ? "Background checks on" : "Background checks off") : "Live market inputs";
+    native ? (continuous ? "Continuous training" : background ? `Background · ${background} min` : "Background training off") : "Live market inputs";
+  const connection = byId("connection");
+  connection.dataset.status = !connected ? "offline" : unreachable ? "unreachable" : "online";
+  byId("connection-label").textContent = !connected ? "Offline" : unreachable ? "Workspace unreachable" : "Online";
+  byId("connection-detail").textContent = !connected ?
+    (native ? "Cached markets and historical training are available." : "Showing available cached information.") :
+    unreachable ? "Market updates are delayed." :
+    mode === "live" && state?.checkedAt ? `Last feed check ${relative(state.checkedAt).toLowerCase()}` : "";
   const notice = byId("notice");
   notice.textContent = state?.notice || "";
   notice.hidden = !notice.textContent;
@@ -150,11 +186,11 @@ function ticker(item) {
 function renderOverview(asset) {
   const tickers = pins.map(market).filter(Boolean);
   return `
-    <section aria-label="Watchlist snapshot">
+    <section class="overview-watchlist" aria-label="Watchlist snapshot">
       <div class="section-heading"><h2>Watchlist</h2><a class="text-button" href="#watchlist">View watchlist ${icon("chevron_right")}</a></div>
       <div class="ticker-grid">${tickers.length ? tickers.map(ticker).join("") : '<p class="section-note">Pin a market to see its price here.</p>'}</div>
     </section>
-    <div class="trade-grid">${renderChart(asset)}${renderForecast(asset)}</div>
+    <div class="trade-grid">${renderForecast(asset)}${renderChart(asset)}</div>
     <div class="detail-grid">${renderNewsCard(asset)}${renderLearning(asset)}</div>
     <p class="section-note">${icon("info")}${mode === "demo" ? "Sample prices, headlines, and outcomes illustrate how Signal Lab works." :
       "Stocks follow U.S. trading sessions. Crypto trades around the clock. Confidence is a model estimate."}</p>`;
@@ -162,6 +198,7 @@ function renderOverview(asset) {
 
 function quoteStatus(asset) {
   if (mode === "demo") return ["Sample market data", ""];
+  if (!connected || unreachable) return [asset.quote ? "Cached price" : "Feed unavailable", "idle"];
   if (!asset.quote) return [state.refreshing ? "Connecting to feed" : "Waiting for prices", "idle"];
   if (!asset.fresh) return ["Cached price", "idle"];
   if (asset.kind === "crypto") return ["Live quote", "good"];
@@ -189,14 +226,17 @@ function renderChart(asset) {
 function renderForecast(asset) {
   const forecast = asset.forecast;
   const horizon = asset.kind === "crypto" ? "4-hour horizon" : "Next close";
-  const header = `<div class="forecast-head"><div class="forecast-label"><span class="forecast-icon">${icon("stars")}</span>Model forecast</div><span class="horizon">${horizon}</span></div>`;
+  const selector = state.markets.map((item) =>
+    `<option value="${item.symbol}"${item.symbol === asset.symbol ? " selected" : ""}>${escapeText(item.name)} · ${item.symbol}</option>`).join("");
+  const header = `<div class="forecast-head"><div class="forecast-label"><span class="forecast-icon">${icon("stars")}</span>Model forecast</div><span class="horizon">${horizon}</span></div>
+    <label class="forecast-market"><span>Market</span><select id="forecast-market" aria-label="Forecast market">${selector}</select></label>`;
   if (!forecast) {
     const detail = state.refreshing ? "Gathering price history and recent headlines." : "A forecast will appear when fresh price history is available.";
     return `<section class="forecast-card" aria-label="Model forecast">${header}${blank("Waiting for a forecast", detail, "insights")}</section>`;
   }
   const up = forecast.probability >= .5;
-  const likelihood = Math.max(forecast.probability, 1 - forecast.probability);
-  const expired = forecast.target <= state.now;
+  const likelihood = confidenceValue(forecast);
+  const expired = forecast.target <= Date.now();
   const direction = up ? "Upside" : "Downside";
   const strength = likelihood < .535 ? "Weak signal" : likelihood < .63 ? "Moderate signal" : "Stronger signal";
   const targetTime = asset.kind === "crypto" && forecast.target - state.now < day && !expired ?
@@ -210,6 +250,13 @@ function renderForecast(asset) {
   }
   const targetLine = expired ? `Target close · ${targetTime}` : `Evaluates at ${targetTime}`;
   const pending = forecast.status === "pending";
+  const evidence = forecast.evidence;
+  const raw = evidence ? percent(up ? evidence.raw : 1 - evidence.raw) : null;
+  const support = top.find((factor) => (factor.value >= 0) === up);
+  const opposition = top.find((factor) => (factor.value >= 0) !== up);
+  const reason = [support, opposition].filter(Boolean).map((factor) =>
+    `${escapeText(factor.label)} favored ${factor.value >= 0 ? "upside" : "downside"}.`).join(" ") ||
+    "The inputs gave a small directional signal.";
   return `<section class="forecast-card" aria-label="Model forecast">
     ${header}
     <div class="outlook"><h2>${direction} bias</h2>${icon(up ? "trending_up" : "trending_down", up ? "outlook-arrow" : "outlook-arrow down")}</div>
@@ -218,8 +265,19 @@ function renderForecast(asset) {
       <div class="confidence-ring" style="--meter:${confidence(forecast)}" aria-label="${confidence(forecast)} confidence"><span>${confidence(forecast)}</span></div>
       <div class="confidence-copy"><h3>Model confidence</h3><p>${strength} · ${pending && !expired ? "Outcome pending" : expired && pending ? "Awaiting price" : resultText(forecast.status)}</p></div>
     </div>
-    <div class="driver-area"><h3>Contributing signals</h3><div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div></div>
-    <p class="forecast-footer">${icon("schedule")}${targetLine}</p>
+    <p class="forecast-footer">${icon("schedule")}${targetLine}${mode === "live" && (!connected || unreachable) ? " · Saved forecast" : ""}</p>
+    <div class="driver-area"><h3>Confidence reason</h3><p class="forecast-reason">${reason}</p>
+      <div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div>
+      <details class="forecast-explainer" id="confidence-details"${explanationOpen ? " open" : ""}>
+        <summary>Why ${confidence(forecast)}?</summary>
+        ${evidence ? `<div class="confidence-flow"><span><small>Signal estimate</small><strong>${raw}</strong></span>
+          <span aria-hidden="true">→</span><span><small>Calibrated confidence</small><strong>${confidence(forecast)}</strong></span></div>
+          <p>Past performance and sample size kept ${percent(evidence.weight)} of the signal’s distance from 50%. The model used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
+          '<p>This earlier forecast has saved signals and confidence. New forecasts also save their calibration evidence.</p>'}
+        ${top.length ? `<ul class="confidence-factors">${top.map((factor) =>
+          `<li><span>${escapeText(factor.label)}</span><strong>${factor.value > 0 ? "Upside" : "Downside"}</strong></li>`).join("")}</ul>` : ""}
+      </details>
+    </div>
   </section>`;
 }
 
@@ -271,19 +329,49 @@ function renderLearning(asset) {
   </section>`;
 }
 
+function currentForecast(asset) {
+  const forecast = asset.forecast;
+  return forecast?.status === "pending" && forecast.target > Date.now() ? forecast : null;
+}
+
+function rankMarkets(left, right) {
+  if (marketOrder === "random") return randomOrder.indexOf(left.symbol) - randomOrder.indexOf(right.symbol);
+  if (marketOrder === "name") return left.name.localeCompare(right.name);
+  const isConfidence = marketOrder === "confidence" || marketOrder === "low";
+  const leftForecast = isConfidence ? currentForecast(left) : null;
+  const rightForecast = isConfidence ? currentForecast(right) : null;
+  const a = isConfidence ? (leftForecast ? confidenceValue(leftForecast) : null) : left.quote?.change;
+  const b = isConfidence ? (rightForecast ? confidenceValue(rightForecast) : null) : right.quote?.change;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    return Number(Number.isFinite(b)) - Number(Number.isFinite(a)) || left.name.localeCompare(right.name);
+  }
+  return (marketOrder === "low" || marketOrder === "loss" ? a - b : b - a) || left.name.localeCompare(right.name);
+}
+
 function renderWatchlist() {
-  const rows = state.markets.map((asset) => {
+  const assets = state.markets.filter((asset) => marketKind === "all" || asset.kind === marketKind).sort(rankMarkets);
+  const rows = assets.map((asset) => {
     const pinned = pins.includes(asset.symbol);
+    const forecast = currentForecast(asset);
+    const up = forecast?.probability >= .5;
     return `<div class="watch-row">
       <button type="button" class="asset-button" data-action="asset" data-symbol="${asset.symbol}">${assetMark(asset.symbol)}
         <span><span class="ticker-symbol">${asset.symbol}</span><span class="ticker-name">${escapeText(asset.name)}</span></span></button>
       <span class="watch-price">${money(asset.quote?.price)}</span>
       <span>${changeBadge(asset.quote?.change)}</span>
-      <span class="watch-type">${asset.kind === "crypto" ? "Crypto" : "U.S. equity"}</span>
+      <span class="watch-confidence">${forecast ? `<strong>${confidence(forecast)}</strong><small class="${up ? "positive" : "negative"}">${up ? "Upside" : "Downside"}</small>` :
+        '<strong>—</strong><small>No active forecast</small>'}</span>
       <button class="pin-button" type="button" data-action="pin" data-symbol="${asset.symbol}" aria-label="${pinned ? "Unpin" : "Pin"} ${asset.symbol}" aria-pressed="${pinned}">${icon(pinned ? "check" : "add")}</button>
     </div>`;
   });
-  return `<section class="panel large-panel"><div class="toolbar"><h2>Markets</h2><span class="tag neutral">${pins.length} pinned</span></div>
+  return `<section class="panel large-panel"><div class="toolbar"><h2>Markets</h2><div class="filters watch-filters">
+      <select class="filter" id="market-kind" aria-label="Market type">${[["all", "All markets"], ["stock", "Stocks"], ["crypto", "Crypto"]].map(([id, label]) =>
+        `<option value="${id}"${marketKind === id ? " selected" : ""}>${label}</option>`).join("")}</select>
+      <select class="filter" id="market-order" aria-label="Sort markets">${Object.entries(sortOptions).map(([id, label]) =>
+        `<option value="${id}"${marketOrder === id ? " selected" : ""}>${label}</option>`).join("")}</select>
+      ${marketOrder === "random" ? '<button class="text-button" type="button" data-action="shuffle">Shuffle</button>' : ""}
+    </div></div>
+    <div class="watch-row watch-head" aria-hidden="true"><span>Market</span><span>Price</span><span>Change</span><span>Confidence</span><span></span></div>
     <div class="watch-table">${rows.join("")}</div></section>`;
 }
 
@@ -316,6 +404,7 @@ function renderModel() {
     ${metric("check", summary.total, "Scored forecasts", "Settled forecasts that updated the model")}
     ${metric("psychology", summary.total ? (summary.error / summary.total).toFixed(3) : "—", "Brier score", "Probability error from 0 to 1. Lower is better.")}
   </div>
+  ${renderTraining(assets)}
   <section class="panel large-panel"><div class="toolbar"><h2>Forecast history</h2><div class="filters">
     ${selectMarkets("model-filter", modelFilter)}
     <select class="filter" id="outcome-filter" aria-label="Filter by outcome">${options.map(([value, label]) =>
@@ -323,13 +412,48 @@ function renderModel() {
   </div></div>
   <div class="history-list">${visible.length ? visible.map(historyRow).join("") : blank("No matching forecasts", "New forecasts will appear here.", "schedule")}</div>
   </section>
-  <section class="panel large-panel settings-panel"><h2>Historical model training</h2>
-    <p class="learn-note">The model learns from price and volume first. New forecasts also use eligible headlines and are scored when their target price arrives.</p>
+  <section class="panel large-panel settings-panel"><h2>Historical validation</h2>
+    <p class="learn-note">Walk-forward checks measure how the model performed on earlier periods using only the data available at each check.</p>
     ${assets.map((asset) => {
       const validation = asset.stats.validation;
       const accuracy = validation.total ? `${percent(validation.hits / validation.total)} walk-forward accuracy` : "Waiting for sufficient history";
       return `<div class="setting-row"><div><strong>${asset.symbol}</strong><p>${accuracy}</p></div><span class="tag neutral">${validation.total} checks</span></div>`;
     }).join("")}
+  </section>`;
+}
+
+function renderTraining(assets) {
+  const total = assets.reduce((sum, asset) => {
+    const training = asset.training || {};
+    sum.candles += training.candles || 0;
+    sum.examples += training.examples || 0;
+    sum.passes += training.passes || 0;
+    sum.last = Math.max(sum.last, training.lastAt || 0);
+    return sum;
+  }, { candles: 0, examples: 0, passes: 0, last: 0 });
+  const number = (value) => (value || 0).toLocaleString();
+  const session = native?.continuousTraining?.() === true;
+  const status = state.training ? "Training now" : session ? "Continuous session active" :
+    total.last ? `Last batch ${relative(total.last).toLowerCase()}` : "Ready for a batch";
+  const train = mode === "demo" ? '<button class="primary-button" type="button" data-action="mode" data-mode="live">Use live training</button>' :
+    `<button class="primary-button" type="button" data-action="train"${state.training ? " disabled" : ""}>${icon("bolt")}Train now</button>`;
+  const dataActions = native ?
+    '<button class="text-button" type="button" data-action="export-training">Download data</button><button class="text-button" type="button" data-action="import-training">Import data</button>' :
+    '<a class="text-button" href="api/training-data" download>Download data</a><button class="text-button" type="button" data-action="import-training">Import data</button><input type="file" id="training-file" accept=".json,application/json" hidden>';
+  return `<section class="panel large-panel training-card">
+    <div class="toolbar"><div><h2>Historical training</h2><p class="training-status"><span class="feed-dot ${state.training || session ? "good" : "idle"}"></span>${status}</p></div>${train}</div>
+    <div class="training-totals">
+      <div><strong>${number(total.candles)}</strong><span>Saved candles</span></div>
+      <div><strong>${number(total.examples)}</strong><span>Examples replayed</span></div>
+      <div><strong>${number(total.passes)}</strong><span>Completed passes</span></div>
+    </div>
+    <p class="training-note">${escapeText(state.trainingNote || "Replay uses older price and volume, including offline. Scored forecast accuracy is tracked independently.")}</p>
+    <details class="training-breakdown"><summary>Training by market</summary>${assets.map((asset) => {
+      const training = asset.training || {};
+      const last = training.lastAt ? ` · Last batch ${number(training.lastCount)}` : "";
+      return `<div class="training-market"><strong>${asset.symbol}</strong><span>${number(asset.stats.baselineSamples)} initial · ${number(training.examples)} replayed${last}</span><span>${number(training.passes)} passes</span></div>`;
+    }).join("")}</details>
+    <div class="training-actions"><div><strong>Training data</strong><small>Historical candles in JSON</small></div><div>${dataActions}</div></div>
   </section>`;
 }
 
@@ -363,7 +487,8 @@ function renderNews() {
 }
 
 function renderSettings() {
-  const enabled = native ? native.backgroundEnabled() : false;
+  const minutes = native?.backgroundMinutes?.() || 0;
+  const continuous = native?.continuousTraining?.() === true;
   const feeds = mode === "live" ? state.markets.flatMap((item) => item.issues.map((issue) => `${item.symbol} · ${issue}`)) : [];
   return `<div class="settings-grid">
     <section class="panel settings-panel large-panel">
@@ -372,9 +497,12 @@ function renderSettings() {
         <button class="primary-button" type="button" data-action="mode" data-mode="${mode === "demo" ? "live" : "demo"}">
           ${icon("language")}${mode === "demo" ? "Use live feeds" : "Use sample data"}</button>
       </div>
-      <div class="setting-row"><div><strong>Background learning</strong><p>${native ? "Android checks live markets about every 30 minutes when network and battery conditions allow." : "Install the Android app for background checks on your phone."}</p></div>
-        <button class="toggle" type="button" role="switch" data-action="background" aria-label="Background learning" aria-checked="${enabled}"${native ? "" : " disabled"}><span></span></button>
+      <div class="setting-row"><div><strong>Scheduled training</strong><p>${native ? "Replay saved candles and check for new market data when connected." : "Available in the Android app."}</p></div>
+        ${native ? `<select class="filter" id="training-interval" aria-label="Scheduled training interval">${[[0, "Off"], [15, "About 15 min"], [30, "About 30 min"]].map(([value, label]) =>
+          `<option value="${value}"${minutes === value ? " selected" : ""}>${label}</option>`).join("")}</select>` : ""}
       </div>
+      ${native ? `<div class="setting-row"><div><strong>Continuous training</strong><p>${continuous ? "Active. Stop the session here or from its notification." : "Start a session that replays saved candles about every two minutes."}</p></div>
+        <button class="primary-button" type="button" data-action="continuous">${continuous ? "Stop session" : "Start session"}</button></div>` : ""}
       <div class="setting-row"><div><strong>Last live check</strong><p>${mode === "live" && state.checkedAt ? timestamp.format(state.checkedAt) : "Switch to live feeds to see the last check."}</p></div></div>
       ${native ? `<div class="setting-row backup-row"><div><strong>Learning backup</strong><p>Save or restore your model and forecast history.</p></div>
         <div class="backup-actions"><button class="primary-button" type="button" data-action="export-learning">Export</button>
@@ -387,7 +515,7 @@ function renderSettings() {
       <details open><summary>Inputs and data sources</summary><p>Coinbase Exchange supplies crypto trades and hourly candles. Nasdaq supplies U.S. equity quotes and regular-session prices, which may be delayed. Recent headlines come from Google News RSS.</p></details>
       <details><summary>How the model learns</summary><p>The model fits patterns in momentum, trend, relative strength, volume, trading ranges, and headline tone. Each new forecast is scored against the matching closing price. Correct and incorrect outcomes both update the model. Flat closes and missing prices are excluded from accuracy.</p></details>
       <details><summary>What confidence means</summary><p>The percentage estimates the chance of the displayed direction. It is adjusted toward 50% when past forecasts offer little evidence. Percentages near 50% indicate a weak signal.</p></details>
-      <details><summary>Why checks can run late</summary><p>Android allows checks while the app is closed. Sleep modes, network access, and power settings can delay them. Reopen Signal Lab after a force stop to resume background checks.</p></details>
+      <details><summary>When background training runs</summary><p>Scheduled training runs when Android allows it, including with saved data offline. Continuous sessions use a foreground service and are subject to Android’s time limits. Reopen Signal Lab after a force stop to resume scheduled training.</p></details>
     </section>
   </div>`;
 }
@@ -609,12 +737,14 @@ async function api(operation) {
   if (native) {
     if (operation === "refresh") return JSON.parse(native.refresh());
     if (operation === "quotes") return JSON.parse(native.pollQuotes());
+    if (operation === "train") return JSON.parse(native.train());
     return JSON.parse(native.snapshot(mode === "demo"));
   }
   const snapshot = operation === "snapshot";
   const response = await fetch(snapshot ? `api/state?mode=${mode}` : `api/${operation}`, {
     method: snapshot ? "GET" : "POST",
-    cache: "no-store"
+    cache: "no-store",
+    headers: operation === "train" ? { "Content-Type": "application/json" } : undefined
   });
   if (!response.ok) throw new Error("The workspace could not be reached.");
   return response.json();
@@ -624,16 +754,58 @@ async function load(operation = "snapshot", quiet = false) {
   const request = ++version;
   clearTimeout(poll);
   try {
+    if (!connected && (operation === "refresh" || operation === "quotes")) operation = "snapshot";
     const next = await api(operation);
     if (request !== version || next.mode !== mode) return;
+    unreachable = false;
     state = next;
     render();
-    if (next.refreshing) poll = setTimeout(() => load("snapshot", true), 1700);
+    if (next.refreshing || next.training) poll = setTimeout(() => load("snapshot", true), 1200);
   } catch (error) {
     if (request !== version) return;
-    if (!quiet || !state) showToast("Couldn’t reach the workspace. Try refreshing.");
+    if (!native && connected) unreachable = true;
+    syncHeader();
+    if (state && route === "overview") render();
+    if (!quiet || !state) showToast(connected ? "Couldn’t reach the workspace. Try refreshing." : "Offline. Market updates are paused.");
     if (!state) screen.innerHTML = `<section class="panel">${blank("Workspace unavailable", "Use the refresh button to try again.")}</section>`;
   }
+}
+
+function selectAsset(symbol) {
+  if (!market(symbol)) return;
+  selected = symbol;
+  remember("asset", symbol);
+  range = "1D";
+  if (route !== "overview") location.hash = "overview";
+  else render();
+}
+
+async function importBrowserTraining(file) {
+  if (!file) return;
+  if (file.size > 8 * 1024 * 1024) {
+    showToast("Choose a training file under 8 MiB.");
+    return;
+  }
+  try {
+    const response = await fetch("api/training-data", {
+      method: "POST", body: file, headers: { "Content-Type": "application/json" }
+    });
+    if (!response.ok) throw new Error("Import failed");
+    showToast("Training candles added.");
+    if (mode === "live") load("snapshot");
+  } catch {
+    showToast("Couldn’t import the selected training file.");
+  }
+}
+
+function updateConnection() {
+  const previouslyConnected = connected;
+  connected = networkOnline();
+  if (previouslyConnected === connected) return;
+  unreachable = false;
+  if (!connected) render();
+  else if (mode === "live") load("quotes", true);
+  else render();
 }
 
 function modeMenu(open) {
@@ -675,7 +847,7 @@ document.addEventListener("click", (event) => {
       break;
     case "refresh":
       load(mode === "live" ? "refresh" : "snapshot");
-      showToast(mode === "demo" ? "Sample workspace refreshed" : "Checking the market feeds");
+      showToast(mode === "demo" ? "Sample workspace refreshed" : connected ? "Checking the market feeds" : "Offline. Showing cached data.");
       break;
     case "range":
       range = button.dataset.range;
@@ -683,12 +855,7 @@ document.addEventListener("click", (event) => {
       screen.querySelector(`[data-range="${range}"]`)?.focus({ preventScroll: true });
       break;
     case "asset":
-      if (!market(symbol)) break;
-      selected = symbol;
-      remember("asset", symbol);
-      range = "1D";
-      if (route !== "overview") location.hash = "overview";
-      else render();
+      selectAsset(symbol);
       break;
     case "pin":
       if (!market(symbol)) break;
@@ -706,12 +873,25 @@ document.addEventListener("click", (event) => {
       newsFilter = selected;
       location.hash = "news";
       break;
-    case "background":
-      if (native) {
-        const on = native.setBackground(!native.backgroundEnabled());
-        render();
-        showToast(on ? "Background learning enabled" : "Background learning paused");
-      }
+    case "shuffle":
+      randomOrder = shuffledSymbols();
+      render();
+      screen.querySelector('[data-action="shuffle"]')?.focus({ preventScroll: true });
+      break;
+    case "train":
+      if (mode === "live") load("train");
+      break;
+    case "continuous":
+      if (!native) break;
+      native.setContinuousTraining(!native.continuousTraining());
+      setTimeout(() => load("snapshot", true), 700);
+      break;
+    case "export-training":
+      if (native) native.trainingData(true);
+      break;
+    case "import-training":
+      if (native) native.trainingData(false);
+      else byId("training-file")?.click();
       break;
     case "export-learning":
     case "restore-learning":
@@ -727,9 +907,30 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("change", (event) => {
   const id = event.target.id;
+  const value = event.target.value;
   if (id === "model-filter") modelFilter = event.target.value;
   else if (id === "outcome-filter") outcomeFilter = event.target.value;
   else if (id === "news-filter") newsFilter = event.target.value;
+  else if (id === "market-kind" && ["all", "stock", "crypto"].includes(value)) {
+    marketKind = value;
+    remember("market-kind", value);
+  } else if (id === "market-order" && Object.hasOwn(sortOptions, value)) {
+    marketOrder = value;
+    remember("market-order", value);
+    if (value === "random") randomOrder = shuffledSymbols();
+  } else if (id === "forecast-market") {
+    selectAsset(value);
+    byId(id)?.focus({ preventScroll: true });
+    return;
+  } else if (id === "training-interval" && native) {
+    const interval = native.setBackgroundMinutes(Number(value));
+    showToast(interval === Number(value) ? (interval ? "Training schedule saved" : "Scheduled training paused") :
+      "Android could not change the schedule");
+  } else if (id === "training-file") {
+    importBrowserTraining(event.target.files[0]);
+    event.target.value = "";
+    return;
+  }
   else return;
   render();
   byId(id)?.focus({ preventScroll: true });
@@ -749,14 +950,30 @@ window.addEventListener("hashchange", () => {
 });
 
 window.addEventListener("signal-lab-restored", () => load("snapshot"));
+window.addEventListener("signal-lab-connectivity", updateConnection);
+window.addEventListener("online", updateConnection);
+window.addEventListener("offline", updateConnection);
+screen.addEventListener("toggle", (event) => {
+  if (event.target.id === "confidence-details") explanationOpen = event.target.open;
+}, true);
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && mode === "live") load("quotes", true);
+  if (document.hidden) return;
+  updateConnection();
+  if (mode === "live") load(connected ? "quotes" : "snapshot", true);
+  else if (native) syncHeader();
 });
 
 setInterval(() => {
-  if (!document.hidden && mode === "live") load("quotes", true);
+  if (!document.hidden && mode === "live") load(connected ? "quotes" : "snapshot", true);
 }, 60_000);
+
+setInterval(() => {
+  if (document.hidden || !native || (route !== "model" && route !== "settings")) return;
+  if (!state?.training && !state?.refreshing && (document.activeElement === document.body || !screen.contains(document.activeElement))) {
+    load("snapshot", true);
+  }
+}, 10_000);
 
 syncHeader();
 load(mode === "live" ? "refresh" : "snapshot");

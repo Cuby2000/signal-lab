@@ -17,6 +17,8 @@ final class InstrumentState {
     List<String> issues = new ArrayList<>();
     JSONObject quote;
     JSONArray intraday = new JSONArray();
+    private List<Bar> archive = new ArrayList<>();
+    final HistoricalTraining training = new HistoricalTraining();
     LearningModel model;
     long checkedAt;
 
@@ -34,11 +36,22 @@ final class InstrumentState {
         if (input.news != null) news = input.news;
         news.removeIf(item -> item.at > now || item.at < now - 3 * Market.DAY);
         if (input.bars != null) {
+            archive = TrainingArchive.merge(market, trainingBars(), new ArrayList<>(), input.bars);
             bars = input.bars;
-            if (model == null) model = LearningModel.fit(market, bars, bars.size() - 1);
+            if (model == null || model.baselineSamples < 12 && model.resolved.total == 0 && forecasts.isEmpty()) {
+                model = LearningModel.fit(market, bars, bars.size() - 1);
+            }
             settle(now);
             issue(now);
         }
+    }
+
+    List<Bar> trainingBars() {
+        return archive.isEmpty() ? bars : archive;
+    }
+
+    void importTraining(List<Bar> imported) {
+        archive = TrainingArchive.merge(market, trainingBars(), imported, bars);
     }
 
     private void settle(long now) {
@@ -115,6 +128,7 @@ final class InstrumentState {
             .put("fresh", quoteFresh(now)).put("historyFresh", historyFresh(now)).put("checkedAt", checkedAt)
             .put("bars", series).put("intraday", intraday).put("news", headlines).put("issues", new JSONArray(issues))
             .put("forecast", latest() != null ? latest().view() : JSONObject.NULL).put("history", history)
+            .put("training", training.json().put("candles", trainingBars().size()))
             .put("stats", model != null ? model.stats() : new LearningModel().stats());
     }
 
@@ -127,6 +141,7 @@ final class InstrumentState {
         for (Forecast forecast : forecasts) storedForecasts.put(forecast.json());
         return new JSONObject().put("bars", storedBars).put("news", storedNews).put("forecasts", storedForecasts)
             .put("quote", quote).put("intraday", intraday).put("model", model == null ? null : model.json())
+            .put("archive", TrainingArchive.rows(archive)).put("training", training.json())
             .put("checkedAt", checkedAt).put("issues", new JSONArray(issues));
     }
 
@@ -142,6 +157,9 @@ final class InstrumentState {
         if (issues != null) for (int i = 0; i < issues.length(); i++) state.issues.add(issues.getString(i));
         state.quote = data.optJSONObject("quote");
         state.intraday = data.getJSONArray("intraday");
+        JSONArray savedArchive = data.optJSONArray("archive");
+        if (savedArchive != null) state.archive = TrainingArchive.readRows(savedArchive);
+        state.training.read(data.optJSONObject("training"));
         if (data.optJSONObject("model") != null) state.model = LearningModel.read(data.getJSONObject("model"));
         state.checkedAt = data.getLong("checkedAt");
         return state;

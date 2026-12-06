@@ -10,16 +10,21 @@ final class Forecast {
     final double price, probability;
     final double[] features, drivers;
     final int headlines;
+    private final Evidence evidence;
     String status = "pending";
     double actual;
 
     Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model) {
-        this(bar.at, issued, target, bar.close, model.calibrate(model.raw(features)), features,
-            model.contributions(features), headlines);
+        this(bar, issued, target, features, headlines, model.contributions(features), new Evidence(model, features));
+    }
+
+    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, double[] drivers, Evidence evidence) {
+        this(bar.at, issued, target, bar.close, 0.5 + (evidence.raw - 0.5) * evidence.weight,
+            features, drivers, headlines, evidence);
     }
 
     private Forecast(long reference, long issued, long target, double price, double probability,
-                     double[] features, double[] drivers, int headlines) {
+                     double[] features, double[] drivers, int headlines, Evidence evidence) {
         this.reference = reference;
         this.issued = issued;
         this.target = target;
@@ -28,6 +33,7 @@ final class Forecast {
         this.features = features;
         this.drivers = drivers;
         this.headlines = headlines;
+        this.evidence = evidence;
     }
 
     void settle(double close, LearningModel model) {
@@ -49,7 +55,8 @@ final class Forecast {
         }
         return new JSONObject().put("reference", reference).put("issued", issued).put("target", target)
             .put("price", price).put("probability", probability).put("status", status)
-            .put("actual", actual).put("headlines", headlines).put("factors", factors);
+            .put("actual", actual).put("headlines", headlines).put("factors", factors)
+            .put("evidence", evidence == null ? JSONObject.NULL : evidence.json());
     }
 
     JSONObject json() throws JSONException {
@@ -65,9 +72,36 @@ final class Forecast {
         }
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
-            features, drivers, data.optInt("headlines"));
+            features, drivers, data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")));
         result.status = data.getString("status");
         result.actual = data.optDouble("actual", 0);
         return result;
+    }
+
+    private static final class Evidence {
+        final double raw, weight;
+        final int historical, live;
+
+        Evidence(LearningModel model, double[] features) {
+            this(model.raw(features), model.confidenceWeight(), model.validation.total, model.resolved.total);
+        }
+
+        Evidence(double raw, double weight, int historical, int live) {
+            this.raw = raw;
+            this.weight = weight;
+            this.historical = historical;
+            this.live = live;
+        }
+
+        JSONObject json() throws JSONException {
+            return new JSONObject().put("raw", raw).put("weight", weight)
+                .put("historical", historical).put("live", live);
+        }
+
+        static Evidence read(JSONObject evidence) throws JSONException {
+            if (evidence == null) return null;
+            return new Evidence(evidence.getDouble("raw"), evidence.getDouble("weight"),
+                evidence.getInt("historical"), evidence.getInt("live"));
+        }
     }
 }
