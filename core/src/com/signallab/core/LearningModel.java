@@ -26,6 +26,8 @@ final class LearningModel {
     double priceError;
     double recentError;
     double recentWeight;
+    final Score independentLive = new Score();
+    long calibrationThrough;
 
     LearningModel() {
         weights[NEWS] = 0.25;
@@ -154,24 +156,29 @@ final class LearningModel {
 
     double confidenceWeight(Horizon horizon) {
         // Consecutive forecasts at longer horizons share much of the same price window.
-        double liveWeight = 2.0 / horizon.bars;
-        double count = validation.total + resolved.total * liveWeight;
-        double error = (validation.error + resolved.error * liveWeight + 3) / (count + 12);
+        double count = validation.total + independentLive.total;
+        double error = (validation.error + independentLive.error + 3) / (count + 12);
         double recentShare = 0.6 * recentWeight / (recentWeight + 6);
         if (recentWeight > 0) error += recentShare * (recentError / recentWeight - error);
         double skill = Math.max(0, 1 - error / 0.25);
         return (0.26 + 0.74 * Math.sqrt(skill)) * count / (count + 14);
     }
 
-    void learn(Forecast forecast, boolean up) {
+    void learn(Forecast forecast, boolean up, Horizon horizon) {
         resolved.add(forecast.probability, up);
-        double delta = forecast.probability - (up ? 1 : 0);
-        recentError = 0.93 * recentError + delta * delta;
-        recentWeight = 0.93 * recentWeight + 1;
-        if (Double.isFinite(forecast.priceOnly) && Double.isFinite(forecast.withNews)) {
-            newsScore.add(forecast.priceOnly, forecast.withNews, up);
+        // Keep all resolved outcomes for reporting, but only independent windows
+        // for confidence and news promotion; adjacent long-horizon labels overlap.
+        if (forecast.reference >= calibrationThrough && forecast.target > forecast.reference) {
+            calibrationThrough = forecast.target;
+            independentLive.add(forecast.probability, up);
+            double delta = forecast.probability - (up ? 1 : 0);
+            recentError = 0.93 * recentError + delta * delta;
+            recentWeight = 0.93 * recentWeight + 1;
+            if (Double.isFinite(forecast.priceOnly) && Double.isFinite(forecast.withNews)) {
+                newsScore.add(forecast.priceOnly, forecast.withNews, up);
+            }
         }
-        update(forecast.features, up, 1.6, true);
+        update(forecast.features, up, 1.6 / Math.max(1, horizon.bars), true);
     }
 
     void learnTrial(double[] features, Bar reference, Bar outcome, double predicted) {
@@ -214,6 +221,7 @@ final class LearningModel {
     JSONObject stats() throws JSONException {
         return new JSONObject().put("baselineSamples", baselineSamples)
             .put("validation", validation.json()).put("resolved", resolved.json())
+            .put("independentLive", independentLive.json())
             .put("newsScore", newsScore.json())
             .put("moveSamples", moveSamples).put("typicalMove", typicalMove)
             .put("priceSamples", priceSamples).put("priceError", priceError);
@@ -221,7 +229,8 @@ final class LearningModel {
 
     JSONObject json() throws JSONException {
         return stats().put("weights", vector(weights)).put("gradient", vector(squaredGradient))
-            .put("recentError", recentError).put("recentWeight", recentWeight);
+            .put("recentError", recentError).put("recentWeight", recentWeight)
+            .put("calibrationThrough", calibrationThrough);
     }
 
     static LearningModel read(JSONObject object) throws JSONException {
@@ -238,11 +247,16 @@ final class LearningModel {
         model.typicalMove = object.optDouble("typicalMove", 0);
         model.priceSamples = object.optInt("priceSamples");
         model.priceError = object.optDouble("priceError", 0);
-        model.recentError = object.optDouble("recentError", 0);
-        model.recentWeight = object.optDouble("recentWeight", 0);
+        JSONObject independent = object.optJSONObject("independentLive");
+        if (independent != null) {
+            model.independentLive.read(independent);
+            model.calibrationThrough = object.optLong("calibrationThrough");
+            model.recentError = object.optDouble("recentError", 0);
+            model.recentWeight = object.optDouble("recentWeight", 0);
+        }
         model.validation.read(object.getJSONObject("validation"));
         model.resolved.read(object.getJSONObject("resolved"));
-        model.newsScore.read(object.optJSONObject("newsScore"));
+        if (independent != null) model.newsScore.read(object.optJSONObject("newsScore"));
         return model;
     }
 
