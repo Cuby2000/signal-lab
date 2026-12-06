@@ -678,6 +678,18 @@ button.headline:hover .headline-title { color: var(--accent-deep); }
 .validation-cards small, .validation-cards span { font-size: 10px; color: var(--muted); }
 .validation-cards strong { display: block; margin: 4px 0; font-size: 15px; }
 
+.forward-test .toolbar p, .forward-test details p, .forward-table small {
+  color: var(--muted); font-size: 11px; line-height: 1.45;
+}
+.forward-test .toolbar { flex-wrap: wrap; }
+.forward-test .filter { max-width: 100%; }
+.forward-test details { margin-top: 10px; font-size: 11px; }
+.forward-test details p { margin-top: 6px; }
+.forward-table { width: 100%; border-collapse: collapse; margin: 10px 0 18px; font-size: 11px; }
+.forward-table th, .forward-table td { text-align: left; vertical-align: top; padding: 8px 4px; border-bottom: 1px solid #eeeaf6; }
+.forward-table thead th { color: var(--muted); }
+.forward-table small { display: block; margin-top: 3px; }
+
 @media (max-width: 680px) {
   .paper-chart-card, .paper-hero { padding-inline: 13px; }
   .paper-chart, .calibration-chart { height: 193px; }

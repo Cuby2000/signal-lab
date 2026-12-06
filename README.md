@@ -58,6 +58,12 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - The one-minute directional forecast is available. Minute candles cannot verify an entry between the issue and close of a one-minute trade. That horizon requires finer data before the simulator can qualify it. Long periods or sparse feeds may need more saved history.
 - Existing forecasts, training archives and paper balances survive an update signed with the same key. The learning backup also includes the fitted return model and its test results. [Rolling-origin evaluation](https://otexts.com/fpp3/tscv.html)
 
+## Signal Lab 2.1
+
+- **Paper → Forward test** watches new live return forecasts as they are issued. It freezes the original estimate and a five-candle momentum forecast, then scores both against the same target close alongside a flat-price baseline. It tests nonoverlapping windows per market and horizon and reports missing closes and missing entry prices.
+- Two independent virtual books compare Signal Lab and momentum against $100 in cash. They use the same fresh observed prices, costs, risk limits and uncertainty margin. Each book shows balance, realized profit or loss after costs, closed trades, and drawdown. The test runs during normal foreground and background market updates, including while regular paper entries are paused or pending qualification.
+- Forward results, pending forecasts, captured prices and virtual positions persist across app restarts and in-place updates. The dashboard starts fresh on first use in 2.1 and collects evidence from subsequent live forecasts.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.

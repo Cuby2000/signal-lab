@@ -34,6 +34,7 @@ public final class TrainingCheck {
         crossMarketInputIsLagged();
         paperTradingUsesFutureObservedFills();
         provesTradeCostsAndFrozenBook();
+        forwardTestKeepsOriginalPredictionsAndFirstFill();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -453,6 +454,92 @@ public final class TrainingCheck {
         assert restored.verification().start > verification.end;
         assert restored.verification().end == day;
         assert !ReturnTraining.supports(Horizon.ONE_MINUTE);
+    }
+
+    private static void forwardTestKeepsOriginalPredictionsAndFirstFill() throws Exception {
+        long reference = 50 * Market.DAY;
+        long issued = reference + 5_000;
+        long target = reference + Market.HOUR;
+        long entry = reference + 2 * Market.MINUTE;
+        Horizon horizon = Horizon.ONE_HOUR;
+        EnumMap<Market, InstrumentState> universe = new EnumMap<>(Market.class);
+        InstrumentState btc = new InstrumentState(Market.BTC);
+        universe.put(Market.BTC, btc);
+        for (int i = 5; i >= 0; i--) {
+            double price = 100 - i * 2;
+            btc.bars.add(new Bar(reference - i * Market.HOUR, price, price, price, price, 100));
+        }
+        HorizonState state = btc.horizons.get(horizon);
+        JSONObject first = forwardForecast(btc.bars.get(5), issued, target, horizon, 108);
+        state.forecasts.add(Forecast.read(first));
+        assert !new ForwardTest(issued + 1).advance(universe, issued + 1);
+        ForwardTest forward = new ForwardTest(issued - 1);
+        btc.quote = MarketFeeds.quote(100, null, issued, true, true, "", "Coinbase Exchange");
+        assert forward.advance(universe, issued);
+        assert forward.view().getJSONObject("all").getInt("pending") == 1;
+        assert forward.view().getJSONObject("model").getInt("open") == 0;
+        forward = ForwardTest.read(forward.json());
+
+        state.forecasts.set(0, Forecast.read(first.put("netReturn", new ReturnModel.Estimate(82, 80, 84).json())));
+        btc.quote = MarketFeeds.quote(101, null, entry, true, true, "", "Coinbase Exchange").put("bid", 100.8).put("ask", 101.2);
+        assert forward.advance(universe, entry + 500);
+        assert forward.view().getJSONObject("model").getInt("open") == 1;
+        assert forward.view().getJSONObject("momentum").getInt("open") == 1;
+        assert !forward.advance(universe, entry + 500);
+        forward = ForwardTest.read(forward.json());
+        btc.quote = MarketFeeds.quote(103, null, entry + 1_000, true, true, "", "Coinbase Exchange");
+        forward.advance(universe, entry + 1_000);
+
+        Bar actual = new Bar(target, 103, 112, 102, 110, 100);
+        btc.bars.add(actual);
+        assert forward.advance(universe, target);
+        JSONObject report = forward.view();
+        JSONObject scored = report.getJSONObject("all");
+        assert scored.getInt("scored") == 1;
+        assert Math.abs(scored.getDouble("modelMae") - 0.02) < 1e-9;
+        assert Math.abs(scored.getDouble("flatMae") - 0.10) < 1e-9;
+        JSONObject trace = report.getJSONArray("recent").getJSONObject(0);
+        assert trace.getDouble("predicted") == 108;
+        assert trace.getJSONObject("entry").getLong("at") == entry;
+        assert trace.getJSONObject("entry").getLong("observed") == entry + 500;
+        assert trace.getJSONObject("entry").getDouble("price") == 101;
+        assert trace.getJSONObject("entry").getBoolean("quote");
+        assert report.getJSONObject("model").getInt("trades") == 1;
+        assert report.getJSONObject("momentum").getInt("trades") == 1;
+        assert report.getJSONObject("model").getDouble("realised") > 0;
+        assert report.getJSONObject("momentum").getDouble("paid") > 0;
+
+        long secondIssued = target + 5_000, secondTarget = target + Market.HOUR;
+        state.forecasts.add(Forecast.read(forwardForecast(actual, secondIssued, secondTarget, horizon, 120)));
+        assert forward.advance(universe, secondIssued);
+        // The old quote appears only after the target. The close is scoreable,
+        // but an observed entry would have been too late to place a trade.
+        btc.quote = MarketFeeds.quote(111, null, secondTarget - 1_000, true, true, "", "Coinbase Exchange");
+        Bar secondActual = new Bar(secondTarget, 110, 113, 109, 112, 100);
+        btc.bars.add(secondActual);
+        assert forward.advance(universe, secondTarget + 500);
+        assert !forward.advance(universe, secondTarget + 501);
+        report = forward.view();
+        assert report.getJSONObject("all").getInt("scored") == 2;
+        assert report.getJSONObject("all").getInt("noEntry") == 1;
+        assert report.getJSONObject("model").getInt("trades") == 1;
+
+        long missingTarget = secondTarget + Market.HOUR;
+        state.forecasts.add(Forecast.read(forwardForecast(secondActual, secondTarget + 5_000, missingTarget, horizon, 121)));
+        assert forward.advance(universe, secondTarget + 5_000);
+        btc.bars.add(new Bar(missingTarget + Market.HOUR, 112, 115, 109, 113, 100));
+        assert forward.advance(universe, missingTarget + horizon.closeGrace() + 1);
+        report = forward.view();
+        assert report.getJSONObject("all").getInt("missing") == 1;
+        assert report.getJSONObject("all").getInt("scored") == 2;
+        assert report.getJSONObject("all").getInt("noEntry") == 2;
+    }
+
+    private static JSONObject forwardForecast(Bar reference, long issued, long target, Horizon horizon, double close)
+            throws Exception {
+        Forecast forecast = new Forecast(reference, issued, target, new double[LearningModel.FEATURE_COUNT], 0,
+            new LearningModel(), horizon);
+        return forecast.json().put("netReturn", new ReturnModel.Estimate(close, close - 2, close + 2).json());
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

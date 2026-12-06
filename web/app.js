@@ -89,6 +89,8 @@ let modelTab = "training";
 let trialChoice = "";
 let paperState = null;
 let paperPeriod = "all";
+let paperView = "account";
+let forwardGroup = "all";
 let paperPending = false;
 const openedDetails = new Set();
 
@@ -510,6 +512,11 @@ function resultText(status) {
 function renderPaper() {
   if (!paperState) return `<section class="panel large-panel">${blank("Loading the paper account", "Reading saved balance and positions.", "query_stats")}</section>`;
   const p = paperState;
+  const tabs = `<div class="segment model-tabs" role="group" aria-label="Paper view">
+    <button type="button" data-action="paper-view" data-view="account" aria-pressed="${paperView === "account"}">Paper account</button>
+    <button type="button" data-action="paper-view" data-view="forward" aria-pressed="${paperView === "forward"}">Forward test</button>
+  </div>`;
+  if (paperView === "forward") return tabs + renderForwardTest(p);
   const gain = p.equity - p.start;
   const increase = gain >= 0;
   const signed = (value) => `${value < 0 ? "−" : "+"}${money(Math.abs(value))}`;
@@ -523,7 +530,7 @@ function renderPaper() {
   const tradeRows = p.recent.map(item => `<div class="paper-row">
     <div><strong>${escapeText(item.market)} · ${item.side > 0 ? "Long" : "Short"}</strong><small>${timestamp.format(item.closed)} · ${conviction(item)}</small><small>Fees ${money(item.entryFee + item.exitFee)}</small></div>
     <span>${money(item.entry)} → ${money(item.exit)}</span><strong class="${item.profit >= 0 ? "positive" : "negative"}">${signed(item.profit)}</strong></div>`).join("");
-  return `<section class="panel paper-equity">
+  return tabs + `<section class="panel paper-equity">
     <div class="paper-hero"><div><p>Virtual account value</p><h2>${money(p.equity)}</h2>
       <span class="paper-return">${increase ? "+" : "−"}${Math.abs(100 * gain / p.start).toFixed(2)}% · ${signed(gain)} since start</span></div>
       <div class="paper-status"><span>${escapeText(p.enabled && !p.demo && p.readable !== false && connected ? (p.saving ? "Saving account" : p.audit?.passed ? "Auto trading on" : "Awaiting verified strategy") : line)}</span>
@@ -554,6 +561,54 @@ function renderPaper() {
     </section>${renderPaperAudit(p.audit)}`;
 }
 
+function renderForwardTest(paper) {
+  const forward = paper.forward;
+  if (paper.demo) return `<section class="panel large-panel"><div class="toolbar"><div><h2>Live forward test</h2>
+    <p>Switch to live prices to start collecting forecasts and their outcomes.</p></div>
+    <button class="primary-button" type="button" data-action="mode" data-mode="live">Use live prices</button></div></section>`;
+  if (!forward || forward.readable === false) return `<section class="panel large-panel">
+    ${blank("Forward test unavailable", "The saved forward test could not be reached.", "query_stats")}</section>`;
+
+  const {all, groups, recent, model, momentum, start} = forward;
+  const key = row => `${row.market}/${row.horizon}`;
+  const group = groups.find(row => key(row) === forwardGroup);
+  const score = group || all;
+  const formatError = value => Number.isFinite(value) ? `${(100 * value).toFixed(2)}%` : "—";
+  const date = new Intl.DateTimeFormat([], {dateStyle:"medium"});
+  const row = (name, book) => `<tr><th scope="row">${name}</th><td><strong>${money(book.equity)}</strong>
+    <small>${book.realised >= 0 ? "+" : "−"}${money(Math.abs(book.realised))} realized</small></td>
+    <td>${book.trades} closed<small>${book.open} open</small></td><td>${formatError(book.drawdown)}</td></tr>`;
+  const outcomes = recent.filter(item => !group || key(item) === forwardGroup).slice(0, 8).map(item => `<div class="paper-row">
+    <div><strong>${escapeText(item.market)} · ${escapeText(item.label)}</strong><small>${timestamp.format(item.target)}</small></div>
+    <div><strong>${money(item.predicted)} → ${money(item.actual)}</strong><small>Model estimate → target close</small></div>
+    <div><strong>${item.entry ? money(item.entry.price) : "No price"}</strong><small>${item.entry ? `${item.entry.quote ? "Quote" : "Candle price"} · ${clock.format(item.entry.at)}` : "No simulated entry"}</small></div>
+  </div>`).join("");
+  const status = !connected || unreachable ? "Offline · Saved results" : forward.saving ? "Saving results" :
+    all.scored ? `Collecting since ${date.format(forward.since)}` : "Waiting for the first completed forecast";
+  return `<section class="panel large-panel forward-test"><div class="toolbar"><div><h2>Live forward test</h2><p>${status}</p></div></div>
+    <table class="forward-table"><thead><tr><th scope="col">Strategy</th><th scope="col">Balance</th>
+      <th scope="col">Trades</th><th scope="col">Max drawdown</th></tr></thead><tbody>
+      ${row("Signal Lab", model)}${row("Momentum", momentum)}${row("Cash", {equity:start, realised:0, trades:0, open:0, drawdown:0})}
+    </tbody></table>
+    <div class="toolbar"><div><h3>Test balances over time</h3><p id="forward-chart-detail">All markets · Both strategies start with ${money(start)} in virtual cash.</p></div></div>
+    <canvas id="forward-chart" class="paper-chart" role="img" aria-label="Virtual balances for Signal Lab, momentum, and cash"></canvas>
+    <div class="paper-legend"><span>Signal Lab</span><span>Momentum</span><span>Cash</span></div>
+    <details><summary>How the test fills trades</summary><p>The test scores the return model’s original estimate. Both strategies use the first eligible price the app sees after issuance, with the same fees, spread, slippage and position limits. Momentum projects the move over the five candles before the forecast. Cash stays at the starting balance. The test collects results while the regular paper account waits or is paused.</p></details>
+  </section>
+  <section class="panel large-panel forward-test"><div class="toolbar"><div><h2>Forecast error</h2><p>Average error on the same target closes. Lower is better.</p></div>
+    <select id="forward-group" class="filter" aria-label="Forward test market and horizon">
+      <option value="all">All markets and horizons</option>${groups.map(item => `<option value="${escapeText(key(item))}"${group && key(item) === forwardGroup ? " selected" : ""}>${escapeText(item.market)} · ${escapeText(item.label)}</option>`).join("")}
+    </select></div>
+    <div class="validation-cards">
+      <div><small>Signal Lab</small><strong>${formatError(score.modelMae)}</strong><span>${Number.isFinite(score.coverage) ? `${percent(score.coverage)} landed inside its range` : "Awaiting target closes"}</span></div>
+      <div><small>Flat price</small><strong>${formatError(score.flatMae)}</strong></div>
+      <div><small>Momentum</small><strong>${formatError(score.momentumMae)}</strong></div>
+      <div><small>Matched forecasts</small><strong>${score.scored}</strong><span>${score.pending} pending · ${score.missing} missing closes · ${score.noEntry} without an entry price</span></div>
+    </div>
+    <h3>Recent target closes</h3>${outcomes || '<p class="paper-empty">Newly settled forecasts will appear here.</p>'}
+  </section>`;
+}
+
 function renderPaperAudit(audit) {
   if (!audit?.validated) return `<section class="panel large-panel"><h2>Historical strategy test</h2>
     <p class="batch-note">Waiting for enough saved candles to test the strategy on a later block of data.</p></section>`;
@@ -574,17 +629,19 @@ function renderPaperAudit(audit) {
 }
 
 function renderPaperChart() {
-  const canvas = byId("paper-chart");
-  if (!canvas || !paperState) return;
+  const isForward = paperView === "forward";
+  const canvas = byId(isForward ? "forward-chart" : "paper-chart");
+  const book = isForward ? paperState?.forward : paperState;
+  if (!canvas || !book) return;
   const now = Date.now();
-  const from = paperPeriod === "all" ? 0 : now - (paperPeriod === "1d" ? 1 : 7) * day;
-  const data = paperState.curve.filter(point => point[0] >= from);
-  if (!data.length) data.push([Math.max(from, paperState.since), paperState.start, paperState.start]);
+  const from = isForward || paperPeriod === "all" ? 0 : now - (paperPeriod === "1d" ? 1 : 7) * day;
+  const data = book.curve.filter(point => point[0] >= from);
+  if (!data.length) data.push([Math.max(from, book.since), book.start, book.start]);
   const last = data.at(-1);
-  if (last[0] < now) data.push([now, paperState.equity, paperState.benchmark]);
+  if (last[0] < now) data.push(isForward ? [now, book.model.equity, book.momentum.equity] : [now, book.equity, book.benchmark]);
   const {context, width, height} = canvasContext(canvas);
-  const min = Math.min(paperState.start, ...data.flatMap(point => point.slice(1)));
-  const max = Math.max(paperState.start, ...data.flatMap(point => point.slice(1)));
+  const min = Math.min(book.start, ...data.flatMap(point => point.slice(1)));
+  const max = Math.max(book.start, ...data.flatMap(point => point.slice(1)));
   const span = Math.max(0.50, max - min);
   const low = min - span * 0.2, high = max + span * 0.2;
   const left = 50, right = width - 10, top = 12, bottom = height - 21;
@@ -605,7 +662,7 @@ function renderPaperChart() {
     context.beginPath();
     context.setLineDash(dash);
     for (const [index, point] of data.entries()) {
-      const x = xpos(point[0]), y = ypos(column ? point[column] : paperState.start);
+      const x = xpos(point[0]), y = ypos(column ? point[column] : book.start);
       if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
     }
     context.strokeStyle = color;
@@ -619,12 +676,13 @@ function renderPaperChart() {
   context.fillText(monthDay.format(data[0][0]), left, height - 4);
   context.textAlign = "right";
   context.fillText("Now", right, height - 4);
-  const detail = byId("paper-chart-detail");
+  const detail = byId(isForward ? "forward-chart-detail" : "paper-chart-detail");
   canvas.onpointermove = event => {
     const rect = canvas.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const point = data.reduce((best, candidate) => Math.abs(xpos(candidate[0]) - x) < Math.abs(xpos(best[0]) - x) ? candidate : best, data[0]);
-    detail.textContent = `${timestamp.format(point[0])} · ${money(point[1])}`;
+    detail.textContent = isForward ? `${timestamp.format(point[0])} · Signal Lab ${money(point[1])} · Momentum ${money(point[2])}` :
+      `${timestamp.format(point[0])} · ${money(point[1])}`;
   };
 }
 
@@ -644,7 +702,7 @@ async function readPaper(toggle) {
       if (mode !== requestedMode) return;
       paperState = next;
     }
-    if (route === "paper") render();
+    if (route === "paper" && document.activeElement?.id !== "forward-group") render();
   } catch {
     if (toggle != null || !paperState) showToast("The paper account could not be reached.");
   } finally {
@@ -1760,6 +1818,11 @@ document.addEventListener("click", (event) => {
         render();
       }
       break;
+    case "paper-view":
+      paperView = button.dataset.view === "forward" ? "forward" : "account";
+      render();
+      byId("screen").querySelector(`[data-view="${paperView}"]`)?.focus({preventScroll:true});
+      break;
     case "paper-period":
       if (["1d", "7d", "all"].includes(button.dataset.period)) {
         paperPeriod = button.dataset.period;
@@ -1842,6 +1905,8 @@ document.addEventListener("change", (event) => {
     marketOrder = value;
     remember("market-order", value);
     if (value === "random") randomOrder = shuffledSymbols();
+  } else if (id === "forward-group") {
+    forwardGroup = value;
   } else if (id === "forecast-market") {
     selectAsset(value);
     byId(id)?.focus({ preventScroll: true });

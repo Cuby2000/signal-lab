@@ -48,6 +48,10 @@ public final class ForecastEngine {
 
     private final Store store;
     private final Store paperStore;
+    private final Store forwardStore;
+    private ForwardTest forward;
+    private boolean forwardDirty;
+    private boolean forwardReadable = true;
     private PaperPortfolio paper;
     private PaperAudit paperAudit = new PaperAudit();
     private boolean paperAuditDirty;
@@ -86,9 +90,25 @@ public final class ForecastEngine {
     }
 
     public ForecastEngine(Store store, Store paperStore) {
+        this(store, paperStore, null);
+    }
+
+    public ForecastEngine(Store store, Store paperStore, Store forwardStore) {
         this.store = store;
         this.paperStore = paperStore;
-        this.paper = new PaperPortfolio(System.currentTimeMillis());
+        this.forwardStore = forwardStore;
+        long now = System.currentTimeMillis();
+        this.paper = new PaperPortfolio(now);
+        this.forward = new ForwardTest(now);
+        if (forwardStore != null) {
+            try {
+                String raw = forwardStore.read();
+                if (raw != null && !raw.isEmpty()) forward = ForwardTest.read(new JSONObject(raw));
+                else forwardDirty = true;
+            } catch (Exception invalid) {
+                forwardReadable = false;
+            }
+        }
         if (paperStore != null) {
             try {
                 String raw = paperStore.read();
@@ -122,7 +142,8 @@ public final class ForecastEngine {
     public synchronized String paperStatus(boolean demo) throws JSONException {
         if (demo) return new PaperPortfolio(System.currentTimeMillis()).view().put("demo", true).put("audit", paperAudit.view()).toString();
         return paper.view().put("demo", false).put("readable", paperReadable).put("saving", paperDirty)
-            .put("audit", paperAudit.view()).toString();
+            .put("audit", paperAudit.view()).put("forward", forwardReadable
+                ? forward.view().put("saving", forwardDirty) : new JSONObject().put("readable", false)).toString();
     }
 
     public synchronized void setPaperEnabled(boolean enabled) throws IOException, JSONException {
@@ -156,6 +177,19 @@ public final class ForecastEngine {
     private void savePaper() throws IOException, JSONException {
         if (paperDirty && paperStore != null) paperStore.write(paper.json().toString());
         paperDirty = false;
+    }
+
+    private void observeSimulations(long now) {
+        if (!stateReadable) return;
+        advancePaper(now);
+        if (!forwardReadable) return;
+        try {
+            forwardDirty |= forward.advance(live, now);
+            if (forwardDirty && forwardStore != null) forwardStore.write(forward.json().toString());
+            forwardDirty = false;
+        } catch (IOException | JSONException unavailable) {
+            forwardDirty = true;
+        }
     }
 
     private void advancePaper(long now) {
@@ -468,23 +502,26 @@ public final class ForecastEngine {
             }
             if (!changed.isEmpty()) persist(next, changed);
             live.putAll(next);
-            advancePaper(now);
-            checkPaperQuotes(requests.keySet(), now, revision);
+            observeSimulations(now);
+            checkSimulationQuotes(requests.keySet(), now, revision);
         } catch (IOException | JSONException failure) {
             notice = "The latest minute candles could not be saved.";
         }
     }
 
-    private void checkPaperQuotes(Set<Market> markets, long now, long revision) {
-        if (!paperReadable || !paper.active() || !paperAudit.passed()) return;
+    private void checkSimulationQuotes(Set<Market> markets, long now, long revision) {
+        boolean approved = paperReadable && paper.active() && paperAudit.passed();
+        if (!approved && !forwardReadable) return;
         for (Market market : markets) {
             InstrumentState instrument = live.get(market);
             if (now - paperQuoteAttempts.getOrDefault(market, 0L) < 15_000) continue;
             for (HorizonState state : instrument.horizons.values()) {
                 Forecast forecast = state.latest();
-                if (!state.horizon.minute || forecast == null || forecast.paperReturn == null || forecast.marketSpike ||
-                    !paperAudit.allows(market, state.horizon, forecast.paperCutoff) ||
-                    forecast.target <= now || now - forecast.issued > 2 * Market.MINUTE) continue;
+                if (!state.horizon.minute) continue;
+                boolean paperNeedsQuote = approved && forecast != null && forecast.paperReturn != null && !forecast.marketSpike &&
+                    paperAudit.allows(market, state.horizon, forecast.paperCutoff) &&
+                    forecast.target > now && now - forecast.issued <= 2 * Market.MINUTE;
+                if (!paperNeedsQuote && (!forwardReadable || !forward.needsQuote(market, state.horizon, now))) continue;
                 paperQuoteAttempts.put(market, now);
                 CompletableFuture.runAsync(() -> pollQuote(market, instrument.bars, revision), workers);
                 break;
@@ -603,7 +640,7 @@ public final class ForecastEngine {
                 InstrumentState instrument = live.get(market);
                 if (instrument.quote == null || quote.optLong("time") >= instrument.quote.optLong("time")) {
                     instrument.quote = quote;
-                    advancePaper(System.currentTimeMillis());
+                    observeSimulations(System.currentTimeMillis());
                 }
             }
             if (!market.crypto() && quote.optBoolean("open")) {
@@ -626,7 +663,7 @@ public final class ForecastEngine {
             next.put(market, updated);
             persist(next, EnumSet.of(market));
             live.put(market, updated);
-            advancePaper(System.currentTimeMillis());
+            observeSimulations(System.currentTimeMillis());
             notice = "";
         } catch (IOException | JSONException error) {
             notice = "The latest refresh could not be saved. Previous results are still available.";

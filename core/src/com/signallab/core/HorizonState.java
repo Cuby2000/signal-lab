@@ -60,7 +60,7 @@ final class HorizonState {
                 returnQuality.add(forecast, actual.close);
                 forecast.settle(actual.close, model);
                 forecast.compare(liveComparison);
-            } else if (now - forecast.target > (horizon.minute ? 3 * Market.HOUR : horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
+            } else if (now - forecast.target > horizon.closeGrace()) {
                 forecast.status = "unavailable";
             }
         }

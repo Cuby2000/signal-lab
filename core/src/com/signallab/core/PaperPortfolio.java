@@ -49,29 +49,8 @@ final class PaperPortfolio {
 
     boolean advance(EnumMap<Market, InstrumentState> instruments, long now, EntryPolicy policy) throws JSONException {
         if (!active()) return false;
-        boolean fills = false, changed = false;
-        for (Iterator<Map.Entry<Market, Position>> it = open.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<Market, Position> entry = it.next();
-            InstrumentState state = instruments.get(entry.getKey());
-            Position position = entry.getValue();
-            Mark current = quote(state, now, false);
-            Mark exit = null;
-            if (position.target <= now) {
-                Bar bar = firstAtOrAfter(source(state, position.horizon), position.target);
-                if (bar != null && bar.at <= now) exit = new Mark(bar.at, bar.close, TradeCosts.spread(state.market));
-                else if (current != null && current.at >= position.target) exit = current;
-            }
-            if (exit == null && current != null && current.at >= position.markAt) {
-                position.mark = current.price;
-                position.markAt = current.at;
-                if (position.value(current.price, current.spread) <= 0) exit = current;
-            }
-            if (exit != null) {
-                close(position, exit, now);
-                it.remove();
-                changed = fills = true;
-            }
-        }
+        boolean fills = settlePositions(instruments, now);
+        boolean changed = fills;
         List<Candidate> candidates = new ArrayList<>();
         if (enabled) {
             for (InstrumentState instrument : instruments.values()) {
@@ -88,8 +67,7 @@ final class PaperPortfolio {
                     } else if (forecast.target <= now) {
                         expired++;
                     } else {
-                        if (available == null || available.at <= forecast.issued || available.at >= forecast.target ||
-                            instrument.market.crypto() && available.at < ReturnTraining.earliestCryptoEntry(state.horizon, forecast.reference)) continue;
+                        if (!eligibleEntry(available, state.horizon, forecast.reference, forecast.issued, forecast.target, now)) continue;
                         int side = forecast.paperReturn.side(instrument.market, available.price, available.spread);
                         if (side != 0) {
                             double edge = forecast.paperReturn.net(instrument.market, side, available.price, available.spread);
@@ -125,6 +103,50 @@ final class PaperPortfolio {
             changed = true;
         }
         return changed;
+    }
+
+    private boolean settlePositions(EnumMap<Market, InstrumentState> instruments, long now) throws JSONException {
+        boolean filled = false;
+        for (Iterator<Map.Entry<Market, Position>> it = open.entrySet().iterator(); it.hasNext();) {
+            Map.Entry<Market, Position> entry = it.next();
+            InstrumentState state = instruments.get(entry.getKey());
+            Position position = entry.getValue();
+            Mark current = quote(state, now, false);
+            Mark exit = null;
+            if (position.target <= now) {
+                Bar bar = firstAtOrAfter(source(state, position.horizon), position.target);
+                if (bar != null && bar.at <= now) exit = new Mark(bar.at, bar.close, TradeCosts.spread(state.market));
+                else if (current != null && current.at >= position.target) exit = current;
+            }
+            if (exit == null && current != null && current.at >= position.markAt) {
+                position.mark = current.price;
+                position.markAt = current.at;
+                if (position.value(current.price, current.spread) <= 0) exit = current;
+            }
+            if (exit != null) {
+                close(position, exit, now);
+                it.remove();
+                filled = true;
+            }
+        }
+        return filled;
+    }
+
+    boolean advanceForward(EnumMap<Market, InstrumentState> instruments, long now, List<Candidate> candidates) throws JSONException {
+        boolean filled = settlePositions(instruments, now);
+        filled |= openOrders(candidates);
+        markRisk(equity());
+        return filled;
+    }
+
+    JSONObject forwardView() throws JSONException {
+        return new JSONObject().put("equity", equity()).put("drawdown", worstDrawdown)
+            .put("trades", trades).put("open", open.size()).put("realised", realised).put("paid", paid);
+    }
+
+    static boolean eligibleEntry(Mark mark, Horizon horizon, long reference, long issued, long target, long now) {
+        return mark != null && now < target && mark.at <= now && mark.at > issued && mark.at < target &&
+            (!horizon.crypto || mark.at >= ReturnTraining.earliestCryptoEntry(horizon, reference));
     }
 
     void replay(long now, PaperAudit.Frame frame) throws JSONException {
@@ -173,21 +195,26 @@ final class PaperPortfolio {
         return filled;
     }
 
-    private static List<Bar> source(InstrumentState instrument, Horizon horizon) {
+    static List<Bar> source(InstrumentState instrument, Horizon horizon) {
         return horizon.minute ? instrument.minuteBars : horizon.daily ? instrument.dailyBars : instrument.bars;
     }
 
     static Bar firstAtOrAfter(List<Bar> bars, long time) {
+        int index = indexAtOrAfter(bars, time);
+        return index < bars.size() ? bars.get(index) : null;
+    }
+
+    static int indexAtOrAfter(List<Bar> bars, long time) {
         int low = 0, high = bars.size();
         while (low < high) {
             int mid = (low + high) >>> 1;
             if (bars.get(mid).at < time) low = mid + 1;
             else high = mid;
         }
-        return low < bars.size() ? bars.get(low) : null;
+        return low;
     }
 
-    private static Mark quote(InstrumentState state, long now, boolean entry) {
+    static Mark quote(InstrumentState state, long now, boolean entry) {
         if (state == null) return null;
         JSONObject quote = state.quote;
         Mark mark = null;
@@ -199,7 +226,7 @@ final class PaperPortfolio {
                 double bid = quote.optDouble("bid", Double.NaN);
                 double ask = quote.optDouble("ask", Double.NaN);
                 double half = MarketFeeds.validBook(bid, ask) ? (ask - bid) / (ask + bid) : TradeCosts.spread(state.market);
-                mark = new Mark(time, price, Math.max(half, TradeCosts.spread(state.market)));
+                mark = new Mark(time, price, Math.max(half, TradeCosts.spread(state.market)), true);
             }
         }
         List<Bar> source = state.market.crypto() && !state.minuteBars.isEmpty() ? state.minuteBars : state.bars;
@@ -294,11 +321,17 @@ final class PaperPortfolio {
     static final class Mark {
         final long at;
         final double price, spread;
+        final boolean quote;
 
         Mark(long at, double price, double spread) {
+            this(at, price, spread, false);
+        }
+
+        Mark(long at, double price, double spread, boolean quote) {
             this.at = at;
             this.price = price;
             this.spread = spread;
+            this.quote = quote;
         }
     }
 

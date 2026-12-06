@@ -63,6 +63,10 @@ enum Horizon {
         return market.crypto() ? FOUR_HOURS : NEXT_SESSION;
     }
 
+    long closeGrace() {
+        return minute ? 3 * Market.HOUR : crypto ? Market.DAY : 4 * Market.DAY;
+    }
+
     long target(long reference) {
         if (crypto) return reference + bars * step;
         long close = reference;

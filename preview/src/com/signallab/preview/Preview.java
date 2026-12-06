@@ -25,7 +25,7 @@ public final class Preview {
 
     private Preview(Path storage) {
         engine = new ForecastEngine(new MarketFileStore(storage.resolveSibling("market-state"), fileStore(storage)),
-            fileStore(storage.resolveSibling("paper-state-v1.json")));
+            fileStore(storage.resolveSibling("paper-state-v1.json")), fileStore(storage.resolveSibling("forward-test-v1.json")));
     }
 
     private static ForecastEngine.Store fileStore(Path storage) {

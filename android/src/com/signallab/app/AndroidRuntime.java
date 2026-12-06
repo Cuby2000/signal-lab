@@ -49,7 +49,8 @@ final class AndroidRuntime {
     static synchronized ForecastEngine engine(Context context) {
         if (engine == null) {
             engine = new ForecastEngine(new MarketFileStore(new File(context.getFilesDir(), "market-state").toPath(),
-                fileStore(context, "forecast-state-v1.json")), fileStore(context, "paper-state-v1.json"));
+                fileStore(context, "forecast-state-v1.json")), fileStore(context, "paper-state-v1.json"),
+                fileStore(context, "forward-test-v1.json"));
         }
         return engine;
     }
