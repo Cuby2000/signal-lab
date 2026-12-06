@@ -172,10 +172,6 @@ final class LearningModel {
         baselineSamples++;
     }
 
-    void replay(double[] features, boolean up) {
-        update(features, up, 0.08, false);
-    }
-
     private void update(double[] features, boolean up, double rate, boolean live) {
         double target = up ? 1 : 0;
         double priceResidual = target - priceProbability(features);

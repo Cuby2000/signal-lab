@@ -4,11 +4,10 @@ import com.signallab.core.Market.Bar;
 import com.signallab.core.Market.Headline;
 import com.signallab.core.Market.Readings;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -39,8 +38,12 @@ final class InstrumentState {
             quote = input.quote;
         }
         if (input.intraday != null && input.intraday.length() > 0) intraday = input.intraday;
+        if (input.archive != null || input.bars != null) {
+            archive = TrainingArchive.merge(market, trainingBars(),
+                input.archive == null ? Collections.emptyList() : input.archive,
+                input.bars == null ? bars : input.bars);
+        }
         if (input.bars != null) {
-            archive = TrainingArchive.merge(market, trainingBars(), new ArrayList<>(), input.bars);
             bars = input.bars;
             ReplaySeries bootstrap = null;
             for (HorizonState state : horizons.values()) {
@@ -61,7 +64,7 @@ final class InstrumentState {
         newsCheckedAt = now;
     }
 
-    InstrumentState withNews(List<Headline> headlines, long now) {
+    private InstrumentState copy() {
         InstrumentState updated = new InstrumentState(market);
         updated.bars = bars;
         updated.archive = archive;
@@ -73,7 +76,20 @@ final class InstrumentState {
         updated.news = news;
         updated.newsCheckedAt = newsCheckedAt;
         updated.timeline.copyFrom(timeline);
+        return updated;
+    }
+
+    InstrumentState withNews(List<Headline> headlines, long now) {
+        InstrumentState updated = copy();
         updated.applyNews(headlines, now);
+        return updated;
+    }
+
+    InstrumentState withTraining(EnumMap<Horizon, HistoricalTraining> updates) {
+        InstrumentState updated = copy();
+        for (Horizon horizon : updates.keySet()) {
+            updated.horizons.put(horizon, horizons.get(horizon).withTraining(updates.get(horizon)));
+        }
         return updated;
     }
 
@@ -89,8 +105,21 @@ final class InstrumentState {
         return archive.isEmpty() ? bars : archive;
     }
 
-    void importTraining(List<Bar> imported) {
-        archive = TrainingArchive.merge(market, trainingBars(), imported, bars);
+    boolean importTraining(List<Bar> imported) {
+        List<Bar> previous = trainingBars();
+        List<Bar> updated = TrainingArchive.merge(market, previous, imported, bars);
+        if (sameCandles(previous, updated)) return false;
+        archive = updated;
+        for (HorizonState horizon : horizons.values()) horizon.training.archiveChanged();
+        return true;
+    }
+
+    private static boolean sameCandles(List<Bar> before, List<Bar> after) {
+        if (before.size() != after.size()) return false;
+        for (int i = 0; i < before.size(); i++) {
+            if (!before.get(i).sameValues(after.get(i))) return false;
+        }
+        return true;
     }
 
     void issue(long now) {
@@ -153,7 +182,7 @@ final class InstrumentState {
             .put("newsCheckedAt", newsCheckedAt).put("newsUnavailable", newsUnavailable)
             .put("newsImpact", timeline.reactions(market, bars))
             .put("forecast", primaryView.get("forecast")).put("horizons", choices).put("history", history())
-            .put("training", primary().training.json().put("candles", trainingBars().size()))
+            .put("training", primary().training.view().put("candles", trainingBars().size()))
             .put("stats", primaryView.get("stats"));
     }
 
@@ -199,11 +228,11 @@ final class InstrumentState {
     }
 
     private JSONArray archivedOnly() throws JSONException {
-        Set<Long> current = new HashSet<>();
-        for (Bar bar : bars) current.add(bar.at);
         JSONArray older = new JSONArray();
+        int current = 0;
         for (Bar bar : archive) {
-            if (!current.contains(bar.at)) older.put(bar.json());
+            while (current < bars.size() && bars.get(current).at < bar.at) current++;
+            if (current == bars.size() || bars.get(current).at != bar.at) older.put(bar.json());
         }
         return older;
     }

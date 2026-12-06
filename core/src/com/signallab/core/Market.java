@@ -32,7 +32,7 @@ public enum Market {
     }
 
     public boolean crypto() { return kind.equals("crypto"); }
-    int historyLimit() { return crypto() ? 3_000 : 900; }
+    int historyLimit() { return crypto() ? 12_000 : 1_800; }
 
     public static final class Bar {
         public final long at;
@@ -51,6 +51,11 @@ public enum Market {
             return at > 0 && Double.isFinite(close) && Double.isFinite(open) && Double.isFinite(high)
                 && Double.isFinite(low) && Double.isFinite(volume) && close > 0 && open > 0
                 && low > 0 && high >= low && volume >= 0;
+        }
+
+        boolean sameValues(Bar other) {
+            return at == other.at && open == other.open && high == other.high && low == other.low
+                && close == other.close && volume == other.volume;
         }
 
         JSONArray json() throws JSONException {
@@ -95,6 +100,7 @@ public enum Market {
 
     static final class Readings {
         List<Bar> bars;
+        List<Bar> archive;
         JSONObject quote;
         JSONArray intraday;
         long obtainedAt;

@@ -25,6 +25,7 @@ const money = (price) => Number.isFinite(price) ? usd.format(price) : "—";
 const percent = (value) => `${Math.round(value * 100)}%`;
 const confidenceValue = (forecast) => Math.max(forecast.probability, 1 - forecast.probability);
 const confidence = (forecast) => percent(confidenceValue(forecast));
+const trainingMethods = { ADAPTIVE: "Adaptive model", UP_RATE: "Recent up rate", NEUTRAL: "50–50 baseline" };
 const sortOptions = {
   confidence: "Highest confidence", low: "Lowest confidence", name: "Name A–Z",
   gain: "Biggest gain", loss: "Biggest loss", random: "Random"
@@ -308,7 +309,13 @@ function renderForecast(asset) {
   const raw = evidence ? percent(up ? evidence.raw : 1 - evidence.raw) : null;
   const support = top.find((factor) => (factor.value >= 0) === up);
   const opposition = top.find((factor) => (factor.value >= 0) !== up);
-  const reason = [support, opposition].filter(Boolean).map((factor) =>
+  const blend = evidence?.blendWeight || 0;
+  const method = trainingMethods[evidence?.blendMethod];
+  const alternative = evidence?.blendMethod === "ADAPTIVE" ? evidence.adaptive :
+    evidence?.blendMethod === "UP_RATE" ? evidence.baseline : 0.5;
+  const reason = blend > 0 && method ?
+    `${method} gave ${percent(alternative)} odds of finishing up and supplied ${percent(blend)} of the price signal.` :
+    [support, opposition].filter(Boolean).map((factor) =>
     `${escapeText(factor.label)} favored ${factor.value >= 0 ? "upside" : "downside"}.`).join(" ") ||
     "The inputs gave a small directional signal.";
   return `<section class="forecast-card" aria-label="Model forecast">
@@ -324,14 +331,14 @@ function renderForecast(asset) {
       <div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div>
       <details class="forecast-explainer" id="confidence-details"${explanationOpen ? " open" : ""}>
         <summary>Why ${confidence(forecast)}?</summary>
-        ${evidence ? `<div class="confidence-flow"><span><small>Signal estimate</small><strong>${raw}</strong></span>
+        ${evidence ? `<div class="confidence-flow"><span><small>${blend ? "Original signal" : "Signal estimate"}</small><strong>${raw}</strong></span>
           <span aria-hidden="true">→</span><span><small>Calibrated confidence</small><strong>${confidence(forecast)}</strong></span></div>
-          <p>Past performance and sample size kept ${percent(evidence.weight)} of the signal’s distance from 50%. The model used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
+          <p>Past performance and sample size kept ${percent(evidence.weight)} of the original signal’s distance from 50%. It used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
           '<p>This earlier forecast has saved signals and confidence. New forecasts also save their calibration evidence.</p>'}
         ${Number.isFinite(evidence?.priceOnly) ? `<p>${evidence.newsInfluence > 0 ?
           `The forecast applies ${percent(evidence.newsInfluence)} of the learned headline effect.` :
           "Price-only model selected while headline performance is evaluated."}</p>` : ""}
-        ${top.length ? `<ul class="confidence-factors">${top.map((factor) =>
+        ${top.length ? `${blend ? "<p>Factors in the original model</p>" : ""}<ul class="confidence-factors">${top.map((factor) =>
           `<li><span>${escapeText(factor.label)}</span><strong>${factor.value > 0 ? "Upside" : "Downside"}</strong></li>`).join("")}</ul>` : ""}
       </details>
     </div>
@@ -496,11 +503,11 @@ function renderTraining(assets) {
     for (const horizon of horizonChoices(asset)) {
       const training = horizon.training || {};
       sum.examples += training.examples || 0;
-      sum.passes += training.passes || 0;
+      sum.lessons += training.uniqueLessons || 0;
       sum.last = Math.max(sum.last, training.lastAt || 0);
     }
     return sum;
-  }, { candles: 0, examples: 0, passes: 0, last: 0 });
+  }, { candles: 0, examples: 0, lessons: 0, last: 0 });
   const number = (value) => (value || 0).toLocaleString();
   const session = native?.continuousTraining?.() === true;
   const status = state.training ? "Training now" : session ? "Continuous session active" :
@@ -513,32 +520,47 @@ function renderTraining(assets) {
   return `<section class="panel large-panel training-card">
     <div class="toolbar"><div><h2>Historical training</h2><p class="training-status"><span class="feed-dot ${state.training || session ? "good" : "idle"}"></span>${status}</p></div>${train}</div>
     ${mode === "live" ? `<div class="batch-monitor" id="batch-monitor">
-      <div class="batch-head"><div><h3>Training monitor</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">0 examples</strong></div>
+      <div class="batch-head"><div><h3>Live training</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">0 of 21 horizons</strong></div>
       <progress id="batch-progress" value="0" max="1" aria-label="Batch progress"></progress>
+      <p class="batch-note" id="batch-timing"></p>
+      <div class="batch-plot-head"><h3>Probability error</h3><span>Lower is better</span></div>
+      <div class="batch-lanes">
+        <div><span><i class="adaptive-line"></i>Adaptive</span><strong id="batch-error">—</strong></div>
+        <div><span><i class="legacy-line"></i>Original</span><strong id="batch-legacy">—</strong></div>
+        <div><span><i class="baseline-line"></i>Recent up rate</span><strong id="batch-baseline">—</strong></div>
+      </div>
+      <canvas id="batch-chart" role="img" aria-label="Cumulative probability error comparing the adaptive model, original model and recent up rate"></canvas>
+      <p class="batch-note">All three make guesses before each close is revealed. The dashed line is the error of guessing 50–50.</p>
       <div id="replay-trial" class="replay-trial" hidden>
         <div class="batch-head"><h3>Latest blind trial</h3><span id="trial-market"></span></div>
         <div class="trial-values">
           <div><small>Inputs through</small><strong id="trial-inputs"></strong><span id="trial-news"></span></div>
-          <div><small>Model’s guess</small><strong id="trial-guess"></strong></div>
+          <div><small>Adaptive guess</small><strong id="trial-guess"></strong></div>
           <div><small>Revealed close</small><strong id="trial-answer"></strong><span id="trial-target"></span></div>
         </div>
         <canvas id="trial-chart" role="img" aria-label="Known historical prices and the revealed close"></canvas>
         <div class="chart-key"><span><i></i>Known candle history</span><span><i></i>Revealed outcome</span></div>
       </div>
-      <div class="batch-plot-head"><span>Replay probability error</span><strong id="batch-error">—</strong></div>
-      <canvas id="batch-chart" role="img" aria-label="Probability error during historical replay"></canvas>
-      <p class="batch-note">Each point averages up to four examples before the model’s updates. The dashed line marks 50–50 guessing error.</p>
+      <details class="training-breakdown batch-activity" id="batch-activity" hidden>
+        <summary>Batch by market and horizon</summary><div id="batch-runs"></div>
+      </details>
     </div>` : ""}
     <div class="training-totals">
       <div><strong>${number(total.candles)}</strong><span>Saved candles</span></div>
-      <div><strong>${number(total.examples)}</strong><span>Examples replayed</span></div>
-      <div><strong>${number(total.passes)}</strong><span>Completed passes</span></div>
+      <div><strong>${number(total.examples)}</strong><span>Lifetime replay windows</span></div>
+      <div><strong>${number(total.lessons)}</strong><span>Lessons in adaptive models</span></div>
     </div>
-    <p class="training-note">${escapeText(state.trainingNote || "Replay guesses from the candles and headlines available at the cutoff, then reveals the target close.")}</p>
+    <p class="training-note">${escapeText(state.trainingNote || "Train with saved candles. Progress resumes where the last batch ended.")}</p>
     <details class="training-breakdown"><summary>Training by market and horizon</summary>${assets.flatMap((asset) => horizonChoices(asset).map((item) => {
       const training = item.training || {};
-      const last = training.lastAt ? ` · Last batch ${number(training.lastCount)}` : "";
-      return `<div class="training-market"><strong>${asset.symbol} · ${escapeText(item.label)}</strong><span>${number(item.stats.baselineSamples)} initial · ${number(training.examples)} replayed${last}</span><span>${number(training.passes)} passes</span></div>`;
+      const adaptive = item.adaptive || {};
+      const history = adaptive.history || {};
+      const live = adaptive.live || {};
+      return `<div class="training-market"><strong>${asset.symbol} · ${escapeText(item.label)}</strong>
+        <span>${number(training.uniqueLessons)} lessons · ${history.checks || 0} historical / ${live.checks || 0} live checks
+        ${history.checks ? `<small>Historical error · ${history.model.toFixed(3)} adaptive / ${history.legacy.toFixed(3)} original / ${history.baseline.toFixed(3)} up rate</small>` : ""}
+        ${live.checks ? `<small>Live error · ${live.model.toFixed(3)} adaptive / ${live.legacy.toFixed(3)} original / ${live.baseline.toFixed(3)} up rate</small>` : ""}</span>
+        <span>${adaptive.influence > 0 ? `${percent(adaptive.influence)} ${trainingMethods[adaptive.method]}` : "Original model"}</span></div>`;
     })).join("")}</details>
     <div class="training-actions"><div><strong>Training data</strong><small>Historical candles in JSON</small></div><div>${dataActions}</div></div>
   </section>`;
@@ -949,22 +971,37 @@ function renderTrainingProgress() {
   if (!monitor) return;
   const progress = trainingProgress;
   const phase = progress?.phase || "idle";
-  const active = phase === "replaying" || phase === "saving";
+  const active = trainingIsActive(progress);
   const focus = [progress?.market, progress?.horizon].filter(Boolean).join(" · ");
   const labels = {
-    idle: "Waiting for a batch", replaying: focus ? `Replaying ${focus}` : "Preparing historical examples",
-    saving: "Saving updated models", complete: "Batch saved", empty: "Waiting for more historical candles",
-    failed: "The batch could not be saved"
+    idle: "Waiting for a batch", preparing: "Preparing saved data",
+    replaying: focus ? `Training ${focus}` : "Preparing saved data",
+    saving: "Saving updated models", complete: "Batch saved", empty: "No new complete windows",
+    failed: "The batch could not be saved", superseded: "Saved data changed during this batch"
   };
   byId("batch-stage").textContent = labels[phase] || labels.idle;
-  byId("batch-count").textContent = `${progress?.examples || 0} examples`;
+  byId("batch-count").textContent = progress?.total ? `${progress.completed} of ${progress.total} horizons` : "—";
+  byId("batch-timing").textContent = progress?.total ?
+    `${progress.examples.toLocaleString()} windows · ${(progress.scored || 0).toLocaleString()} scored · ${((progress.elapsed || 0) / 1000).toFixed(1)} s` : "";
   byId("batch-progress").max = progress?.total || 1;
   byId("batch-progress").value = progress?.completed || 0;
-  byId("batch-error").textContent = Number.isFinite(progress?.meanError) ? progress.meanError.toFixed(3) : "—";
+  const error = value => Number.isFinite(value) ? value.toFixed(3) : "—";
+  byId("batch-error").textContent = error(progress?.meanError);
+  byId("batch-legacy").textContent = error(progress?.legacyError);
+  byId("batch-baseline").textContent = error(progress?.baselineError);
   const button = monitor.closest(".training-card").querySelector('[data-action="train"]');
   if (button) button.disabled = active;
-  drawTrainingTrace(byId("batch-chart"), progress?.trace || []);
+  drawTrainingTrace(byId("batch-chart"), (progress?.trace || []).filter(Array.isArray));
   renderTrial(progress?.trial);
+  byId("batch-activity").hidden = !progress?.activity?.length;
+  byId("batch-runs").innerHTML = (progress?.activity || []).map(run =>
+    `<div class="training-market"><strong>${escapeText(run.market)} · ${escapeText(run.horizon)}</strong>
+      <span>${run.examples ? `${run.examples} windows` : run.done ? "No new windows" : "Preparing"}</span>
+      <span>${run.scored ? error(run.error) : run.done ? "—" : "Training"}</span></div>`).join("");
+}
+
+function trainingIsActive(progress) {
+  return ["preparing", "replaying", "saving"].includes(progress?.phase);
 }
 
 function renderTrial(trial) {
@@ -974,7 +1011,7 @@ function renderTrial(trial) {
   if (!trial) return;
   byId("trial-market").textContent = `${trial.market} · ${trial.horizon}`;
   byId("trial-inputs").textContent = timestamp.format(trial.referenceAt);
-  byId("trial-news").textContent = `${trial.news} known headlines`;
+  byId("trial-news").textContent = `${trial.news} headlines available to the news model`;
   const up = trial.up >= 0.5;
   byId("trial-guess").textContent = `${percent(up ? trial.up : 1 - trial.up)} ${up ? "up" : "down"}`;
   byId("trial-answer").textContent = trial.revealed ? money(trial.revealed) : "Hidden";
@@ -1029,12 +1066,14 @@ function drawTrainingTrace(canvas, traceData) {
   const end = width - 11;
   const top = 8;
   const floor = height - 19;
-  const upper = traceData.some((error) => error > .5) ? 1 : .5;
-  const yFor = (error) => floor - (error / upper) * (floor - top);
+  const values = traceData.flat();
+  const low = Math.max(0, Math.floor((Math.min(.23, ...values) - .005) * 40) / 40);
+  const high = Math.min(1, Math.ceil((Math.max(.27, ...values) + .005) * 40) / 40);
+  const yFor = error => floor - (error - low) / (high - low) * (floor - top);
   context.font = "700 9px Manrope, sans-serif";
   context.textBaseline = "middle";
   context.fillStyle = "#76798c";
-  for (const error of upper === 1 ? [0, .25, .5, 1] : [0, .25, .5]) {
+  for (const error of [low, .25, high]) {
     const y = yFor(error);
     context.beginPath();
     context.strokeStyle = error === .25 ? "#a4a1ba" : "#e9e7ef";
@@ -1042,31 +1081,34 @@ function drawTrainingTrace(canvas, traceData) {
     context.moveTo(start, y);
     context.lineTo(end, y);
     context.stroke();
-    context.fillText(String(error), 2, y);
+    context.fillText(error.toFixed(2), 2, y);
   }
   context.setLineDash([]);
   if (!traceData.length) {
     context.textAlign = "center";
-    context.fillText("Error trace appears during replay", width / 2, height / 2);
+    context.fillText("Scores appear after the warm-up examples", width / 2, height / 2);
     return;
   }
-  const points = traceData.map((error, index) => [
-    start + (end - start) * index / Math.max(1, traceData.length - 1), yFor(error)
-  ]);
-  context.beginPath();
-  context.moveTo(points[0][0], points[0][1]);
-  for (const [x, y] of points.slice(1)) context.lineTo(x, y);
-  context.strokeStyle = "#7954e7";
-  context.lineWidth = 2;
-  context.stroke();
-  const [x, y] = points.at(-1);
-  context.beginPath();
-  context.arc(x, y, 3.5, 0, Math.PI * 2);
-  context.fillStyle = "#7954e7";
-  context.fill();
+  const colors = ["#7954e7", "#346f87", "#9b5a24"];
+  for (const i of [2, 1, 0]) {
+    const points = traceData.map((row, index) => [
+      start + (end - start) * index / Math.max(1, traceData.length - 1), yFor(row[i])
+    ]);
+    context.beginPath();
+    context.moveTo(points[0][0], points[0][1]);
+    for (const [x, y] of points.slice(1)) context.lineTo(x, y);
+    context.strokeStyle = colors[i];
+    context.lineWidth = i === 0 ? 2.4 : 1.5;
+    context.stroke();
+    const [x, y] = points.at(-1);
+    context.beginPath();
+    context.arc(x, y, 2.6, 0, Math.PI * 2);
+    context.fillStyle = colors[i];
+    context.fill();
+  }
   context.fillStyle = "#686b80";
   context.textAlign = "right";
-  context.fillText("Latest update", end, height - 7);
+  context.fillText("Latest scored windows", end, height - 7);
 }
 
 async function batchRequest(start) {
@@ -1082,7 +1124,7 @@ async function batchRequest(start) {
 function showBatch(batch) {
   trainingProgress = batch;
   renderTrainingProgress();
-  if (batch.started && batch.started !== observedBatch && ["complete", "empty", "failed"].includes(batch.phase)) {
+  if (batch.started && batch.started !== observedBatch && ["complete", "empty", "failed", "superseded"].includes(batch.phase)) {
     observedBatch = batch.started;
     if (mode === "live" && route === "model") load("snapshot", true);
   }
@@ -1101,7 +1143,7 @@ function scheduleTrainingPoll(delay = 0) {
     } catch {
       // The latest available trace remains visible while the preview reconnects.
     }
-    const active = trainingProgress?.phase === "replaying" || trainingProgress?.phase === "saving";
+    const active = trainingIsActive(trainingProgress);
     scheduleTrainingPoll(active ? 300 : 1800);
   }, delay);
 }
@@ -1109,7 +1151,7 @@ function scheduleTrainingPoll(delay = 0) {
 async function startTraining() {
   if (progressRequest) return;
   progressRequest = true;
-  showBatch({ phase: "replaying" });
+  showBatch({ phase: "preparing" });
   try {
     showBatch(await batchRequest(true));
   } catch {

@@ -10,6 +10,7 @@ import java.time.temporal.TemporalAdjusters;
 final class Sessions {
     static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
     static final long PUBLICATION_GRACE = 18 * 60_000L;
+    private static final LocalDate CARTER_MOURNING = LocalDate.of(2025, 1, 9);
 
     private Sessions() {}
 
@@ -45,7 +46,7 @@ final class Sessions {
         LocalDate newYear = LocalDate.of(year, 1, 1);
         if (newYear.getDayOfWeek() == DayOfWeek.SUNDAY) newYear = newYear.plusDays(1);
 
-        return !day.equals(newYear)
+        return !day.equals(CARTER_MOURNING) && !day.equals(newYear)
             && !day.equals(weekday(year, 1, DayOfWeek.MONDAY, 3))
             && !day.equals(weekday(year, 2, DayOfWeek.MONDAY, 3))
             && !day.equals(easter(year).minusDays(2))

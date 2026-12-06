@@ -130,10 +130,11 @@ public final class MainActivity extends Activity {
         try (InputStream input = getContentResolver().openInputStream(file);
              ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
             if (input == null) throw new IOException("Could not open backup");
+            int limit = training ? ForecastEngine.MAX_TRAINING_FILE_BYTES : ForecastEngine.MAX_LEARNING_BACKUP_BYTES;
             byte[] buffer = new byte[8192];
             int read;
             while ((read = input.read(buffer)) != -1) {
-                if (bytes.size() + read > ForecastEngine.MAX_TRAINING_FILE_BYTES) {
+                if (bytes.size() + read > limit) {
                     throw new IOException("File exceeds size limit");
                 }
                 bytes.write(buffer, 0, read);

@@ -7,84 +7,123 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class TrainingProgress {
-    private static final int GROUP_SIZE = 4;
+    private static final int GROUP_SIZE = 64;
     private final long started;
     private final int total;
-    private final List<Double> errors = new ArrayList<>();
+    private final List<double[]> trace = new ArrayList<>();
+    private final List<Run> runs = new ArrayList<>();
     private String phase;
-    private String market = "";
-    private String horizon = "";
-    private int completed;
-    private int examples;
-    private int scored;
-    private double errorSum;
-    private double groupSum;
-    private int groupCount;
+    private long ended;
+    private int completed, examples, scored;
+    private double modelError, legacyError, baselineError;
+    private Run current;
     private Trial trial;
 
     TrainingProgress(long started, int total) {
         this.started = started;
         this.total = total;
-        phase = total > 0 ? "replaying" : "idle";
+        phase = total > 0 ? "preparing" : "idle";
     }
 
     synchronized void focus(Market market, Horizon horizon) {
-        this.market = market.name();
-        this.horizon = horizon.label;
+        phase = "replaying";
+        current = new Run(market.name(), horizon.label);
+        runs.add(current);
     }
 
-    synchronized void guess(double[] graph, long referenceAt, double reference, long target, double up, int news) {
-        trial = new Trial(market, horizon, graph, referenceAt, reference, target, up, news);
+    synchronized void guess(ReplaySeries series, int reference, long target, double up, int news) {
+        trial = new Trial(current.market, current.horizon, series, reference, target, up, news);
     }
 
-    synchronized void reveal(double close, double error) {
-        if (trial != null) trial.revealed = close;
+    synchronized void reveal(double close, double model, double legacy, double baseline) {
+        trial.revealed = close;
         examples++;
-        if (!Double.isFinite(error)) return;
+        current.examples++;
+        if (!Double.isFinite(model) || close == trial.reference) return;
+        double actual = close > trial.reference ? 1 : 0;
+        double modelLoss = square(model - actual);
         scored++;
-        errorSum += error;
-        groupSum += error;
-        groupCount++;
-        if (groupCount == GROUP_SIZE) {
-            errors.add(groupSum / groupCount);
-            groupSum = 0;
-            groupCount = 0;
-        }
+        modelError += modelLoss;
+        legacyError += square(legacy - actual);
+        baselineError += square(baseline - actual);
+        current.scored++;
+        current.error += modelLoss;
+        if (scored % GROUP_SIZE == 0) trace.add(errors());
+    }
+
+    private static double square(double value) {
+        return value * value;
+    }
+
+    private double[] errors() {
+        return new double[] {modelError / scored, legacyError / scored, baselineError / scored};
     }
 
     synchronized void completedHorizon() {
+        current.done = true;
         completed++;
     }
 
     synchronized void phase(String value) {
         phase = value;
+        if ("complete".equals(value) || "empty".equals(value) || "failed".equals(value) || "superseded".equals(value)) {
+            ended = System.currentTimeMillis();
+            if (trial != null) trial.detach();
+        }
     }
 
     synchronized String json() throws JSONException {
-        JSONArray trace = new JSONArray();
-        for (double error : errors) trace.put(error);
-        if (groupCount > 0) trace.put(groupSum / groupCount);
-        return new JSONObject().put("started", started).put("phase", phase)
-            .put("market", market).put("horizon", horizon)
-            .put("completed", completed).put("total", total).put("examples", examples)
-            .put("meanError", scored == 0 ? JSONObject.NULL : errorSum / scored)
-            .put("trace", trace).put("trial", trial == null ? JSONObject.NULL : trial.json()).toString();
+        JSONArray chart = new JSONArray();
+        for (double[] point : trace) chart.put(LearningModel.vector(point));
+        if (scored % GROUP_SIZE > 0) chart.put(LearningModel.vector(errors()));
+        JSONArray activity = new JSONArray();
+        for (Run run : runs) activity.put(run.json());
+        long elapsed = started == 0 ? 0 : Math.max(0, (ended > 0 ? ended : System.currentTimeMillis()) - started);
+        return new JSONObject().put("started", started).put("phase", phase).put("elapsed", elapsed)
+            .put("market", current == null ? "" : current.market).put("horizon", current == null ? "" : current.horizon)
+            .put("completed", completed).put("total", total).put("examples", examples).put("scored", scored)
+            .put("meanError", scored == 0 ? JSONObject.NULL : modelError / scored)
+            .put("legacyError", scored == 0 ? JSONObject.NULL : legacyError / scored)
+            .put("baselineError", scored == 0 ? JSONObject.NULL : baselineError / scored)
+            .put("trace", chart).put("activity", activity)
+            .put("trial", trial == null ? JSONObject.NULL : trial.json()).toString();
+    }
+
+    private static final class Run {
+        final String market, horizon;
+        int examples, scored;
+        double error;
+        boolean done;
+
+        Run(String market, String horizon) {
+            this.market = market;
+            this.horizon = horizon;
+        }
+
+        JSONObject json() throws JSONException {
+            return new JSONObject().put("market", market).put("horizon", horizon)
+                .put("examples", examples).put("scored", scored).put("done", done)
+                .put("error", scored == 0 ? JSONObject.NULL : error / scored);
+        }
     }
 
     private static final class Trial {
-        final double[] graph;
+        ReplaySeries series;
+        double[] graph;
+        final int index;
         final String market, horizon;
         final long referenceAt, target;
         final double reference, up;
         final int news;
         double revealed;
 
-        Trial(String market, String horizon, double[] graph, long referenceAt, double reference, long target, double up, int news) {
+        Trial(String market, String horizon, ReplaySeries series, int index, long target, double up, int news) {
             this.market = market;
             this.horizon = horizon;
-            this.graph = graph;
-            this.referenceAt = referenceAt;
-            this.reference = reference;
+            this.series = series;
+            this.index = index;
+            this.referenceAt = series.bars.get(index).at;
+            this.reference = series.bars.get(index).close;
             this.target = target;
             this.up = up;
             this.news = news;
@@ -92,9 +131,15 @@ final class TrainingProgress {
 
         JSONObject json() throws JSONException {
             return new JSONObject().put("market", market).put("horizon", horizon)
-                .put("graph", LearningModel.vector(graph)).put("referenceAt", referenceAt)
+                .put("graph", LearningModel.vector(series == null ? graph : series.graphThrough(index))).put("referenceAt", referenceAt)
                 .put("reference", reference).put("target", target).put("up", up).put("news", news)
                 .put("revealed", revealed > 0 ? revealed : JSONObject.NULL);
+        }
+
+        void detach() {
+            if (series == null) return;
+            graph = series.graphThrough(index);
+            series = null;
         }
     }
 }

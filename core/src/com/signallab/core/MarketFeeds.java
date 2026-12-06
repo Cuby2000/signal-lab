@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -27,11 +28,13 @@ final class MarketFeeds {
     private static final DateTimeFormatter HISTORY_DATE = DateTimeFormatter.ofPattern("MM/dd/uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_DATE = DateTimeFormatter.ofPattern("MMM d, uuuu", Locale.US);
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.US);
-    Readings collect(Market market, List<Bar> cached, long now) {
+    private final ConcurrentHashMap<Market, Long> archiveChecks = new ConcurrentHashMap<>();
+
+    Readings collect(Market market, List<Bar> cached, int savedCount, long now) {
         Readings inputs = new Readings();
         inputs.obtainedAt = now;
         try {
-            inputs.bars = market.crypto() ? cryptoBars(market, cached, now) : stockBars(market, cached, now);
+            inputs.bars = market.crypto() ? cryptoBars(market, cached, now) : stockBars(market, cached, savedCount, now);
             if (inputs.bars.size() < LearningModel.WARMUP + 1) throw new IOException("Insufficient bars");
         } catch (Exception error) {
             inputs.bars = null;
@@ -49,6 +52,16 @@ final class MarketFeeds {
             } catch (Exception error) {
                 inputs.issues.add("Intraday chart is temporarily unavailable.");
             }
+            List<Bar> observed = inputs.bars == null ? cached : inputs.bars;
+            if (observed.size() >= 30 && savedCount < market.historyLimit() &&
+                now - archiveChecks.getOrDefault(market, 0L) >= 12 * Market.HOUR) {
+                archiveChecks.put(market, now);
+                try {
+                    inputs.archive = StockArchive.fetch(market, observed, now);
+                } catch (Exception ignored) {
+                    // The supplemental archive is independent of the quote and outcome feeds.
+                }
+            }
         }
         return inputs;
     }
@@ -62,7 +75,24 @@ final class MarketFeeds {
         TreeMap<Long, Bar> result = new TreeMap<>();
         for (Bar bar : cached) result.put(bar.at, bar);
         addCrypto(result, market, end, now);
-        int pages = result.size() < 590 ? 2 : 1;
+        int pages = 2;
+        long later = 0;
+        long gapEnd = 0;
+        for (long time : result.descendingKeySet()) {
+            if (later != 0 && later - time > 48 * Market.HOUR) {
+                gapEnd = later - Market.HOUR;
+                break;
+            }
+            later = time;
+        }
+        if (gapEnd > 0) {
+            try {
+                addCrypto(result, market, gapEnd, now);
+                pages--;
+            } catch (Exception ignored) {
+                // A missing page can be retried at the next regular refresh.
+            }
+        }
         for (int page = 0; result.size() < market.historyLimit() - 12 && page < pages; page++) {
             long earlier = result.firstKey() - Market.HOUR;
             try {
@@ -95,20 +125,23 @@ final class MarketFeeds {
         long time = Instant.parse(ticker.getString("time")).toEpochMilli();
         if (price <= 0) throw new IOException("Unusable ticker");
         double base = 0;
-        for (Bar bar : bars) {
-            if (bar.at > time - Market.DAY) break;
-            base = bar.close;
+        for (int i = bars.size() - 1; i >= 0; i--) {
+            Bar bar = bars.get(i);
+            if (bar.at <= time - Market.DAY) {
+                base = bar.close;
+                break;
+            }
         }
         return quote(price, base > 0 ? (price / base - 1) * 100 : null, time, true,
             true, "", market.source);
     }
 
-    private static List<Bar> stockBars(Market market, List<Bar> cached, long now) throws Exception {
+    private static List<Bar> stockBars(Market market, List<Bar> cached, int savedCount, long now) throws Exception {
         LocalDate end = Sessions.date(now);
         TreeMap<Long, Bar> bars = new TreeMap<>();
         for (Bar bar : cached) bars.put(bar.at, bar);
         addStock(bars, market, end, now);
-        if (!bars.isEmpty() && bars.size() < market.historyLimit() - 8) {
+        if (!bars.isEmpty() && savedCount < market.historyLimit() - 8) {
             try {
                 addStock(bars, market, Sessions.date(bars.firstKey()).minusDays(1), now);
             } catch (Exception ignored) {

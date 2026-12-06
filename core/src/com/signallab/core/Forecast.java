@@ -15,7 +15,12 @@ final class Forecast {
     double actual;
 
     Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon) {
-        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon));
+        this(bar, issued, target, features, headlines, model, horizon, null, ForecastComparison.Preference.ORIGINAL);
+    }
+
+    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
+             AdaptiveModel adaptive, ForecastComparison.Preference preference) {
+        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference));
     }
 
     private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence) {
@@ -50,6 +55,14 @@ final class Forecast {
         boolean up = close > price;
         status = (probability >= 0.5) == up ? "correct" : "missed";
         model.learn(this, up);
+    }
+
+    void compare(ForecastComparison comparison) {
+        if (evidence != null && Double.isFinite(evidence.adaptive) && Double.isFinite(evidence.legacyPrice)
+            && Double.isFinite(evidence.baseline) &&
+            ("correct".equals(status) || "missed".equals(status))) {
+            comparison.add(reference, target, evidence.adaptive, evidence.legacyPrice, evidence.baseline, actual > price);
+        }
     }
 
     JSONObject view() throws JSONException {
@@ -92,21 +105,36 @@ final class Forecast {
     private static final class Evidence {
         final double raw, weight;
         final double priceOnly, withNews, newsInfluence;
+        final double adaptive, blendWeight, legacyPrice, baseline;
+        final String blendMethod;
         final int historical, live;
 
-        Evidence(LearningModel model, double[] features, Horizon horizon) {
+        Evidence(LearningModel model, double[] features, Horizon horizon, AdaptiveModel candidate,
+                 ForecastComparison.Preference preference) {
             this(model.newsProbability(features, model.newsScore.influence(horizon)), model.confidenceWeight(horizon),
                 model.validation.total, model.resolved.total,
                 Math.abs(features[LearningModel.NEWS]) >= 0.02 ? model.calibrate(model.priceProbability(features), horizon) : Double.NaN,
                 Math.abs(features[LearningModel.NEWS]) >= 0.02 ? model.calibrate(model.newsProbability(features, 1), horizon) : Double.NaN,
-                model.newsScore.influence(horizon));
+                model.newsScore.influence(horizon), candidate == null ? Double.NaN : candidate.guess(features).probability,
+                preference.weight, preference.method.name(), model.calibrate(model.priceProbability(features), horizon),
+                candidate == null ? Double.NaN : candidate.baseRate());
         }
 
         double calibrated() {
-            return 0.5 + (raw - 0.5) * weight;
+            double legacy = 0.5 + (raw - 0.5) * weight;
+            if (blendWeight == 0) return legacy;
+            double alternative;
+            switch (blendMethod) {
+                case "ADAPTIVE": alternative = adaptive; break;
+                case "UP_RATE": alternative = baseline; break;
+                case "NEUTRAL": alternative = 0.5; break;
+                default: return legacy;
+            }
+            return Math.max(0.01, Math.min(0.99, legacy + blendWeight * (alternative - legacyPrice)));
         }
 
-        Evidence(double raw, double weight, int historical, int live, double priceOnly, double withNews, double newsInfluence) {
+        Evidence(double raw, double weight, int historical, int live, double priceOnly, double withNews, double newsInfluence,
+                 double adaptive, double blendWeight, String blendMethod, double legacyPrice, double baseline) {
             this.raw = raw;
             this.weight = weight;
             this.historical = historical;
@@ -114,20 +142,31 @@ final class Forecast {
             this.priceOnly = priceOnly;
             this.withNews = withNews;
             this.newsInfluence = newsInfluence;
+            this.adaptive = adaptive;
+            this.blendWeight = blendWeight;
+            this.blendMethod = blendMethod;
+            this.legacyPrice = legacyPrice;
+            this.baseline = baseline;
         }
 
         JSONObject json() throws JSONException {
             return new JSONObject().put("raw", raw).put("weight", weight)
                 .put("historical", historical).put("live", live)
                 .put("priceOnly", Double.isFinite(priceOnly) ? priceOnly : JSONObject.NULL)
-                .put("withNews", Double.isFinite(withNews) ? withNews : JSONObject.NULL).put("newsInfluence", newsInfluence);
+                .put("withNews", Double.isFinite(withNews) ? withNews : JSONObject.NULL).put("newsInfluence", newsInfluence)
+                .put("adaptive", Double.isFinite(adaptive) ? adaptive : JSONObject.NULL)
+                .put("blendWeight", blendWeight).put("blendMethod", blendMethod)
+                .put("legacyPrice", Double.isFinite(legacyPrice) ? legacyPrice : JSONObject.NULL)
+                .put("baseline", Double.isFinite(baseline) ? baseline : JSONObject.NULL);
         }
 
         static Evidence read(JSONObject evidence) throws JSONException {
             if (evidence == null) return null;
             return new Evidence(evidence.getDouble("raw"), evidence.getDouble("weight"),
                 evidence.getInt("historical"), evidence.getInt("live"), evidence.optDouble("priceOnly", Double.NaN),
-                evidence.optDouble("withNews", Double.NaN), evidence.optDouble("newsInfluence", 0));
+                evidence.optDouble("withNews", Double.NaN), evidence.optDouble("newsInfluence", 0),
+                evidence.optDouble("adaptive", Double.NaN), evidence.optDouble("blendWeight", 0), evidence.optString("blendMethod"),
+                evidence.optDouble("legacyPrice", Double.NaN), evidence.optDouble("baseline", Double.NaN));
         }
     }
 }

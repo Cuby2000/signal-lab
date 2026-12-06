@@ -64,8 +64,9 @@ final class AndroidRuntime {
 
     static CompletableFuture<Void> runCycle(Context context) {
         ForecastEngine engine = engine(context);
-        CompletableFuture<Void> replay = engine.trainCached(false);
-        return online(context) ? CompletableFuture.allOf(replay, engine.refresh(false)) : replay;
+        if (!online(context)) return engine.trainCached(false);
+        return engine.refresh(false).handle((ignored, unavailable) -> null)
+            .thenCompose(ignored -> engine.trainCached(false));
     }
 
     static int backgroundMinutes(Context context) {

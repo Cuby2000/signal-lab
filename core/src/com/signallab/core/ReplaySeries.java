@@ -8,30 +8,54 @@ final class ReplaySeries {
     private final NewsTimeline timeline;
     private final double[][] technical;
     private final int[] consecutive;
+    private final int[] featureWindow;
 
     ReplaySeries(boolean crypto, List<Bar> bars, NewsTimeline timeline) {
         this.bars = bars;
         this.timeline = timeline;
         technical = new double[bars.size()][];
         consecutive = new int[bars.size()];
-        if (!bars.isEmpty()) consecutive[0] = 1;
+        featureWindow = new int[bars.size()];
+        if (!bars.isEmpty()) {
+            consecutive[0] = 1;
+            featureWindow[0] = 1;
+        }
         for (int i = 1; i < bars.size(); i++) {
             long previous = bars.get(i - 1).at;
             long expected = crypto ? previous + Market.HOUR : Sessions.nextClose(previous);
-            consecutive[i] = bars.get(i).at == expected ? consecutive[i - 1] + 1 : 1;
+            Bar bar = bars.get(i);
+            // A discontinuity at an equity open can be an unadjusted corporate action.
+            double gap = crypto ? 0 : Math.abs(Math.log(bar.open / bars.get(i - 1).close));
+            boolean follows = bar.at == expected;
+            consecutive[i] = follows ? consecutive[i - 1] + 1 : 1;
+            featureWindow[i] = follows && gap < 0.35 ? featureWindow[i - 1] + 1 : 1;
         }
     }
 
     boolean hasTarget(int reference, Horizon horizon, int limit) {
         int target = reference + horizon.bars;
-        return target <= limit && consecutive[target] >= 29 + horizon.bars;
+        return target <= limit && featureWindow[reference] >= 29 && consecutive[target] > horizon.bars;
     }
 
     double[] inputs(int reference, NewsTimeline.Signal news) {
-        if (technical[reference] == null) technical[reference] = LearningModel.inputs(bars, reference, 0);
-        double[] features = technical[reference].clone();
+        double[] features = technicalAt(reference).clone();
         features[LearningModel.NEWS] = news.value;
         return features;
+    }
+
+    double[] technicalAt(int reference) {
+        if (technical[reference] == null) technical[reference] = LearningModel.inputs(bars, reference, 0);
+        return technical[reference];
+    }
+
+    int atOrAfter(long time) {
+        int low = 0, high = bars.size();
+        while (low < high) {
+            int mid = (low + high) / 2;
+            if (bars.get(mid).at < time) low = mid + 1;
+            else high = mid;
+        }
+        return low;
     }
 
     NewsTimeline.Signal newsAt(int reference, Horizon horizon) {
