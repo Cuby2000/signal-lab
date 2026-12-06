@@ -8,14 +8,28 @@ final class ForecastComparison {
     private long through;
     private double modelError, legacyError, baselineError;
     private double recentModel, recentLegacy, recentBaseline, recentCount;
+    // Paired loss differences measured on the exact same non-overlapping outcomes.
+    private int pairedCount;
+    private final double[] meanGain = new double[3];
+    private final double[] gainM2 = new double[3];
+
+    int freshChecks() { return pairedCount; }
 
     void add(long reference, long target, double model, double legacy, double baseline, boolean up) {
-        if (reference < through) return;
+        if (reference < through || target <= reference ||
+            !validProbability(model) || !validProbability(legacy) || !validProbability(baseline)) return;
         through = target;
         double actual = up ? 1 : 0;
         double error = (model - actual) * (model - actual);
         double control = (legacy - actual) * (legacy - actual);
         double drift = (baseline - actual) * (baseline - actual);
+        pairedCount++;
+        double[] gains = {control - error, control - drift, control - 0.25};
+        for (int i = 0; i < gains.length; i++) {
+            double delta = gains[i] - meanGain[i];
+            meanGain[i] += delta / pairedCount;
+            gainM2[i] += delta * (gains[i] - meanGain[i]);
+        }
         total++;
         modelError += error;
         legacyError += control;
@@ -26,19 +40,36 @@ final class ForecastComparison {
         recentBaseline = 0.985 * recentBaseline + drift;
     }
 
+    private static boolean validProbability(double value) {
+        return Double.isFinite(value) && value >= 0 && value <= 1;
+    }
+
+    private double conservativeGain(int index) {
+        if (pairedCount < 2) return Double.NEGATIVE_INFINITY;
+        double standardError = Math.sqrt(Math.max(0, gainM2[index]) / (pairedCount - 1) / pairedCount);
+        // Conservative heuristic, not a formal confidence interval for dependent market data.
+        return meanGain[index] - 2 * standardError;
+    }
+
     enum Method { ORIGINAL, ADAPTIVE, UP_RATE, NEUTRAL }
 
     Preference preference(int minimum, double maximum) {
-        if (total < minimum) return Preference.ORIGINAL;
+        if (pairedCount < minimum || recentCount <= 0) return Preference.ORIGINAL;
         double original = combined(legacyError, recentLegacy);
-        double adaptive = combined(modelError, recentModel);
-        double baseRate = combined(baselineError, recentBaseline);
-        double best = Math.min(adaptive, Math.min(baseRate, 0.25));
-        double advantage = original - best;
-        double weight = maximum * Math.min(1, Math.max(0, (advantage - 0.0005) / 0.008))
-            * recentCount / (recentCount + minimum / 2.0);
-        if (weight == 0) return Preference.ORIGINAL;
-        Method method = best == 0.25 ? Method.NEUTRAL : best == baseRate ? Method.UP_RATE : Method.ADAPTIVE;
+        double[] errors = {combined(modelError, recentModel), combined(baselineError, recentBaseline), 0.25};
+        Method[] methods = {Method.ADAPTIVE, Method.UP_RATE, Method.NEUTRAL};
+        double bestGain = 0.0005;
+        Method method = Method.ORIGINAL;
+        for (int i = 0; i < errors.length; i++) {
+            double gain = Math.min(original - errors[i], conservativeGain(i));
+            if (gain > bestGain) {
+                bestGain = gain;
+                method = methods[i];
+            }
+        }
+        if (method == Method.ORIGINAL) return Preference.ORIGINAL;
+        double weight = maximum * Math.min(1, (bestGain - 0.0005) / 0.008)
+            * pairedCount / (pairedCount + minimum / 2.0);
         return new Preference(method, weight);
     }
 
@@ -58,7 +89,7 @@ final class ForecastComparison {
     }
 
     JSONObject view() throws JSONException {
-        return new JSONObject().put("checks", total)
+        return new JSONObject().put("checks", total).put("freshChecks", pairedCount)
             .put("model", total == 0 ? JSONObject.NULL : modelError / total)
             .put("legacy", total == 0 ? JSONObject.NULL : legacyError / total)
             .put("baseline", total == 0 ? JSONObject.NULL : baselineError / total);
@@ -68,10 +99,11 @@ final class ForecastComparison {
         return new JSONObject().put("total", total).put("through", through)
             .put("modelError", modelError).put("legacyError", legacyError).put("baselineError", baselineError)
             .put("recentModel", recentModel).put("recentLegacy", recentLegacy).put("recentBaseline", recentBaseline)
-            .put("recentCount", recentCount);
+            .put("recentCount", recentCount).put("pairedCount", pairedCount)
+            .put("meanGain", LearningModel.vector(meanGain)).put("gainM2", LearningModel.vector(gainM2));
     }
 
-    void read(JSONObject data) {
+    void read(JSONObject data) throws JSONException {
         if (data == null) return;
         total = data.optInt("total");
         through = data.optLong("through");
@@ -82,5 +114,14 @@ final class ForecastComparison {
         recentLegacy = data.optDouble("recentLegacy", 0);
         recentBaseline = data.optDouble("recentBaseline", 0);
         recentCount = data.optDouble("recentCount", 0);
+        pairedCount = data.optInt("pairedCount", 0);
+        if (pairedCount > 0) {
+            double[] means = LearningModel.vector(data.getJSONArray("meanGain"));
+            double[] moments = LearningModel.vector(data.getJSONArray("gainM2"));
+            if (means.length != 3 || moments.length != 3 || pairedCount > total)
+                throw new JSONException("Invalid paired comparison state");
+            System.arraycopy(means, 0, meanGain, 0, 3);
+            System.arraycopy(moments, 0, gainM2, 0, 3);
+        }
     }
 }
