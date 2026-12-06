@@ -17,7 +17,9 @@ final class AdaptiveModel {
         double pressure = inputs[4], range = inputs[5];
         return new double[] {1, momentum, trend, strength, pressure, range,
             momentum * Math.abs(trend), range * Math.abs(pressure),
-            pressure * Math.abs(momentum), trend * Math.abs(strength)};
+            pressure * Math.abs(momentum), trend * Math.abs(strength),
+            momentum * trend, momentum * strength, pressure * trend,
+            range * strength, momentum * Math.abs(range), strength * Math.abs(momentum)};
     }
 
     double baseRate() {
@@ -90,7 +92,7 @@ final class AdaptiveModel {
 
     private static final class Expert {
         private final double rate, memory;
-        private final double[] weights = new double[10];
+        private final double[] weights = new double[16];
         private final double[] squares = new double[weights.length];
 
         Expert(double rate, double memory) {
@@ -110,7 +112,7 @@ final class AdaptiveModel {
             for (int i = 0; i < weights.length; i++) {
                 double gradient = residual * x[i] - 0.04 * weights[i];
                 squares[i] = decay * squares[i] + importance * gradient * gradient;
-                weights[i] += importance * rate * gradient / Math.sqrt(0.5 + squares[i]);
+                weights[i] = Math.max(-6, Math.min(6, weights[i] + importance * rate * gradient / Math.sqrt(0.5 + squares[i])));
             }
         }
 
@@ -119,9 +121,18 @@ final class AdaptiveModel {
                 .put("squares", LearningModel.vector(squares));
         }
 
+        private static void readExpertVector(JSONObject data, String key, double[] target) throws JSONException {
+            double[] values = LearningModel.vector(data.getJSONArray(key));
+            if (values.length != 10 && values.length != target.length)
+                throw new JSONException("Unsupported expert dimensions");
+            java.util.Arrays.fill(target, 0);
+            System.arraycopy(values, 0, target, 0, values.length);
+        }
+
         void read(JSONObject data) throws JSONException {
-            readVector(data, "weights", weights);
-            readVector(data, "squares", squares);
+            // Existing 10-feature checkpoints remain readable; new interactions start at zero.
+            readExpertVector(data, "weights", weights);
+            readExpertVector(data, "squares", squares);
         }
     }
 }

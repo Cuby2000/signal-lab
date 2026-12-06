@@ -1,0 +1,56 @@
+name: SignalLab Android APK
+on:
+  push:
+    branches: [forecast-engine-reliability]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Run regression checks
+        run: |
+          mkdir -p .build/test-classes
+          mvn -B dependency:get -Dartifact=org.json:json:20250517
+          JSON_JAR="$HOME/.m2/repository/org/json/json/20250517/json-20250517.jar"
+          find core/src core/test -name '*.java' -print0 | xargs -0 javac -cp "$JSON_JAR" -d .build/test-classes
+          java -ea -cp ".build/test-classes:$JSON_JAR" com.signallab.core.TrainingCheck
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Verify SDK installation
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
+      - name: Build and sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNAL_KEYSTORE_BASE64 }}
+          SIGNAL_KEY_PASSWORD: ${{ secrets.SIGNAL_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNAL_KEY_ALIAS }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            export SIGNAL_KEYSTORE="$RUNNER_TEMP/signallab-release.p12"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$SIGNAL_KEYSTORE"
+            chmod 600 "$SIGNAL_KEYSTORE"
+            export SIGNAL_KEY_ALIAS="${KEY_ALIAS:-signal-lab}"
+            bash scripts/build-android.sh
+            echo "Signed with configured repository release key; compatibility still requires matching the installed certificate." > dist/SIGNING.txt
+          else
+            bash scripts/build-android.sh
+            echo "Fresh preview signing key: cannot update an existing installation signed with another key. Export learning backup before uninstalling or replacing any existing app." > dist/SIGNING.txt
+          fi
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/SignalLab.apk >> dist/SIGNING.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SignalLab-1.8-APK
+          path: |
+            dist/SignalLab.apk
+            dist/SIGNING.txt
+          retention-days: 30

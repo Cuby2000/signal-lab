@@ -20,6 +20,9 @@ public final class TrainingCheck {
         batchCheckpointsResumeChronologically();
         comparisonsIgnoreOverlappingOutcomes();
         previousTrainingIsReadable();
+        modelPromotionRequiresConsistentEvidence();
+        adaptiveCheckpointMigrationPreservesPredictions();
+        corporateActionCannotBecomeATrainingLabel();
         minutesUseTheirOwnCloses();
         chartCountUsesOnlyActualLessons();
         releasesRequireAnObservedTimestamp();
@@ -105,6 +108,75 @@ public final class TrainingCheck {
         }
         assert neutral.preference(24, 0.6).method == ForecastComparison.Method.NEUTRAL;
         assert neutral.preference(24, 0.6).weight > 0;
+    }
+
+    private static void modelPromotionRequiresConsistentEvidence() throws Exception {
+        ForecastComparison uncertain = new ForecastComparison();
+        for (int i = 1; i <= 40; i++) {
+            boolean up = i % 2 == 0;
+            uncertain.add(i, i + 1, 0.7, 0.51, 0.5, up);
+        }
+        assert uncertain.preference(36, 0.8).weight == 0;
+        uncertain.add(100, 101, Double.NaN, 0.5, 0.5, true);
+        assert uncertain.total == 40;
+
+        ForecastComparison strong = new ForecastComparison();
+        for (int i = 1; i <= 60; i++) {
+            boolean up = i % 2 == 0;
+            strong.add(i, i + 1, up ? 0.8 : 0.2, 0.5, 0.5, up);
+        }
+        assert strong.preference(36, 0.8).method == ForecastComparison.Method.ADAPTIVE;
+        ForecastComparison reopened = new ForecastComparison();
+        reopened.read(strong.json());
+        assert reopened.freshChecks() == 60;
+        assert reopened.preference(36, 0.8).weight == strong.preference(36, 0.8).weight;
+        JSONObject legacy = strong.json();
+        legacy.remove("pairedCount");
+        legacy.remove("meanGain");
+        legacy.remove("gainM2");
+        ForecastComparison migrated = new ForecastComparison();
+        migrated.read(legacy);
+        assert migrated.total == 60 && migrated.freshChecks() == 0;
+        assert migrated.preference(36, 0.8).weight == 0;
+    }
+
+    private static void adaptiveCheckpointMigrationPreservesPredictions() throws Exception {
+        AdaptiveModel model = new AdaptiveModel();
+        JSONObject original = model.json();
+        for (String name : new String[] {"slow", "fast"}) {
+            for (String field : new String[] {"weights", "squares"}) {
+                org.json.JSONArray vector = original.getJSONObject(name).getJSONArray(field);
+                while (vector.length() > 10) vector.remove(vector.length() - 1);
+            }
+        }
+        AdaptiveModel migrated = new AdaptiveModel();
+        migrated.read(original);
+        double[] features = {1, 0.6, 0.4, -0.3, 0.5, 0.2, 0, 0};
+        assert migrated.guess(features).probability == model.guess(features).probability;
+        for (int i = 0; i < 100; i++) {
+            migrated.score(migrated.guess(features), true);
+            migrated.learn(features, true, 1);
+        }
+        assert migrated.guess(features).probability > 0.5;
+        assert migrated.json().getJSONObject("slow").getJSONArray("weights").length() == 16;
+        AdaptiveModel roundTrip = new AdaptiveModel();
+        roundTrip.read(migrated.json());
+        assert roundTrip.guess(features).probability == migrated.guess(features).probability;
+    }
+
+    private static void corporateActionCannotBecomeATrainingLabel() {
+        List<Bar> bars = new ArrayList<>();
+        long at = 1735833600000L;
+        // Use the same calendar as the production replay.
+        for (int i = 0; i < 40; i++) {
+            double price = i < 35 ? 100 : 50;
+            bars.add(new Bar(at, price, price + 1, price - 1, price, 1000));
+            at = Sessions.nextClose(at);
+        }
+        ReplaySeries replay = new ReplaySeries(0L, bars, new NewsTimeline());
+        assert replay.hasTarget(33, Horizon.NEXT_SESSION, 39);
+        assert !replay.hasTarget(34, Horizon.NEXT_SESSION, 39);
+        assert !replay.hasTarget(33, Horizon.THREE_SESSIONS, 39);
     }
 
     private static void previousTrainingIsReadable() throws Exception {

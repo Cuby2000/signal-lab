@@ -1,0 +1,24 @@
+name: Forecast regression checks
+on:
+  push:
+    branches: [main, forecast-engine-reliability]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile and run core regression checks
+        run: |
+          mkdir -p .build/test-classes
+          mvn -B dependency:get -Dartifact=org.json:json:20250517
+          JSON_JAR="$HOME/.m2/repository/org/json/json/20250517/json-20250517.jar"
+          find core/src core/test -name '*.java' -print0 | xargs -0 javac -cp "$JSON_JAR" -d .build/test-classes
+          java -ea -cp ".build/test-classes:$JSON_JAR" com.signallab.core.TrainingCheck

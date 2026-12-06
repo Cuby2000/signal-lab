@@ -6,6 +6,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class HistoricalTraining {
+    private static final int ENGINE_VERSION = 2;
     private static final int BATCH_SIZE = 512;
     private static final int WARMUP_CHECKS = 24;
     private static final int MINIMUM_CHECKS = 36;
@@ -162,7 +163,7 @@ final class HistoricalTraining {
 
     ForecastComparison.Preference preference(ForecastComparison live) {
         if (published == null) return ForecastComparison.Preference.ORIGINAL;
-        if (live.total >= 12) return live.preference(12, 0.8);
+        if (live.freshChecks() >= MINIMUM_CHECKS) return live.preference(MINIMUM_CHECKS, 0.8);
         return published.comparison.preference(MINIMUM_CHECKS, 0.60);
     }
 
@@ -185,7 +186,7 @@ final class HistoricalTraining {
     }
 
     JSONObject json() throws JSONException {
-        JSONObject data = counters().put("rebuild", rebuild).put("archiveRevision", archiveRevision)
+        JSONObject data = counters().put("engineVersion", ENGINE_VERSION).put("rebuild", rebuild).put("archiveRevision", archiveRevision)
             .put("previousNews", previousNews.json());
         if (walk != null) data.put("walkForward", walk.json());
         if (published != null) {
@@ -205,6 +206,7 @@ final class HistoricalTraining {
         rebuild = data.optBoolean("rebuild");
         archiveRevision = data.optInt("archiveRevision");
         walk = WalkForward.read(data.optJSONObject("walkForward"));
+        if (walk != null && data.optInt("engineVersion", 1) < ENGINE_VERSION) rebuild = true;
         published = data.optBoolean("publishedCurrent") ? walk : WalkForward.read(data.optJSONObject("published"));
         previousNews.read(data.has("previousNews") ? data.optJSONObject("previousNews") : data.optJSONObject("completedNews"));
         if (previousNews.total == 0) previousNews.read(data.optJSONObject("currentNews"));
