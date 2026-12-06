@@ -44,7 +44,7 @@ final class ReplaySeries {
 
     boolean hasTarget(int reference, Horizon horizon, int limit) {
         int target = reference + horizon.bars;
-        return target <= limit && featureWindow[reference] >= 29 && consecutive[target] > horizon.bars;
+        return target <= limit && featureWindow[reference] >= 29 && featureWindow[target] > horizon.bars;
     }
 
     double[] inputs(int reference, NewsTimeline.Signal news) {
