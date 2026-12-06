@@ -19,6 +19,24 @@ final class AdaptiveModel {
         java.util.Arrays.fill(losses, 0.25);
         for (double[] row : regimeLosses) java.util.Arrays.fill(row, 0.25);
     }
+    AdaptiveModel copy() {
+        AdaptiveModel model = new AdaptiveModel();
+        model.slow.copyFrom(slow);
+        model.fast.copyFrom(fast);
+        model.trend.copyFrom(trend);
+        model.reversal.copyFrom(reversal);
+        model.cross.copyFrom(cross);
+        System.arraycopy(losses, 0, model.losses, 0, losses.length);
+        System.arraycopy(regimeCounts, 0, model.regimeCounts, 0, regimeCounts.length);
+        for (int regime = 0; regime < regimeLosses.length; regime++) {
+            System.arraycopy(regimeLosses[regime], 0, model.regimeLosses[regime], 0, losses.length);
+        }
+        model.ups = ups;
+        model.moves = moves;
+        model.lessons = lessons;
+        return model;
+    }
+
     static int regime(double[] x) {
         double direction = 0.65 * x[2] + 0.35 * x[3];
         int trend = direction > 0.25 ? 2 : direction < -0.25 ? 0 : 1;
@@ -165,6 +183,11 @@ final class AdaptiveModel {
             this.indices = indices;
             this.weights = new double[indices == null ? 13 : indices.length];
             this.squares = new double[weights.length];
+        }
+
+        void copyFrom(Expert source) {
+            System.arraycopy(source.weights, 0, weights, 0, weights.length);
+            System.arraycopy(source.squares, 0, squares, 0, squares.length);
         }
 
         double predict(double[] x) {

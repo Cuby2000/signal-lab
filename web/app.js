@@ -347,6 +347,7 @@ function renderForecast(asset) {
   const targetLine = expired ? `Target close · ${targetTime}` : `Evaluates at ${targetTime}`;
   const pending = forecast.status === "pending";
   const evidence = forecast.evidence;
+  const liveAdapted = forecast.experience?.used === true;
   const raw = evidence ? percent(neutral || up ? evidence.raw : 1 - evidence.raw) : null;
   const support = top.find((factor) => (factor.value >= 0) === up);
   const opposition = top.find((factor) => (factor.value >= 0) !== up);
@@ -356,7 +357,8 @@ function renderForecast(asset) {
     evidence?.blendMethod === "UP_RATE" ? evidence.baseline : 0.5;
   const reason = forecast.marketSpike ? "Unusual price and volume movement triggered an abstention." : neutral ?
     (Number.isFinite(forecast.gate) ? `Past results require at least ${percent(forecast.gate)} confidence for a directional call.` :
-      "This forecast has no validated threshold for a directional call. See Model → Validation for the evidence.") : blend > 0 && method ?
+      "This forecast has no validated threshold for a directional call. See Model → Validation for the evidence.") : liveAdapted ?
+    "The live-trained model improved the odds in matched live tests and contributed to this forecast." : blend > 0 && method ?
     `${method} gave ${percent(alternative)} odds of finishing up and supplied ${percent(blend)} of the price signal.` :
     [support, opposition].filter(Boolean).map((factor) =>
     `${escapeText(factor.label)} favored ${factor.value >= 0 ? "upside" : "downside"}.`).join(" ") ||
@@ -377,7 +379,8 @@ function renderForecast(asset) {
         <summary>${neutral ? "Why withhold a call?" : `Why ${confidence(forecast)}?`}</summary>
         ${evidence ? `<div class="confidence-flow"><span><small>${neutral ? "Original up odds" : blend ? "Original signal" : "Signal estimate"}</small><strong>${raw}</strong></span>
           <span aria-hidden="true">→</span><span><small>${neutral ? "Calibrated up odds" : "Calibrated confidence"}</small><strong>${neutral ? percent(forecast.probability) : confidence(forecast)}</strong></span></div>
-          <p>Past performance and sample size kept ${percent(evidence.weight)} of the original signal’s distance from 50%. It used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>` :
+          ${liveAdapted ? `<p>The original odds were ${percent(forecast.experience.incumbent)} up. Adding the live-trained model gave ${percent(forecast.experience.candidate)} up.</p>` :
+            `<p>Past performance and sample size kept ${percent(evidence.weight)} of the original signal’s distance from 50%. It used ${evidence.historical} historical checks and ${evidence.live} scored forecasts available at issuance.</p>`}` :
           '<p>This earlier forecast has saved signals and confidence. New forecasts also save their calibration evidence.</p>'}
         ${Number.isFinite(evidence?.priceOnly) ? `<p>${evidence.newsInfluence > 0 ?
           `The forecast applies ${percent(evidence.newsInfluence)} of the learned headline effect.` :
@@ -799,7 +802,29 @@ function renderValidation() {
     </div>
     <p class="batch-note">${test?.cutoff ? `Frozen model cutoff ${timestamp.format(test.cutoff)} · Test through ${timestamp.format(test.end)}` :
       "A frozen test runs once this horizon has enough historical candles."}</p>
-  </section>${renderReturnValidation(horizon)}`;
+  </section>${renderLiveExperience(quality.experience)}${renderReturnValidation(horizon)}`;
+}
+
+function renderLiveExperience(experience) {
+  const count = experience?.checks || 0;
+  const minimum = experience?.minimumChecks || 24;
+  const status = experience?.usingAdapted ? "Live-trained model contributing to forecasts" :
+    count < minimum ? `Comparing issued odds on new outcomes · ${count} of at least ${minimum} checks` :
+    "The live-trained model is still being tested against the current forecast";
+  const error = value => Number.isFinite(value) ? value.toFixed(3) : "—";
+  const latest = Number.isFinite(experience?.before) && Number.isFinite(experience?.after) ?
+    `${(experience.before * 100).toFixed(1)}% → ${(experience.after * 100).toFixed(1)}% up` : "Waiting for an outcome";
+  return `<section class="panel large-panel validation-panel"><div class="toolbar"><div>
+    <h2>Learning from live outcomes</h2><p>${status}</p></div></div>
+    <div class="validation-cards">
+      <div><small>Live outcomes used</small><strong>${(experience?.lessons || 0).toLocaleString()}</strong>
+        <span>${experience?.through ? `Last trained through ${timestamp.format(experience.through)}` : "Waiting for a complete live window"}</span></div>
+      <div><small>Odds before and after the latest lesson</small><strong>${latest}</strong><span>Same chart inputs</span></div>
+      <div><small>Current forecast Brier</small><strong>${error(experience?.incumbent)}</strong><span>${count} matched checks</span></div>
+      <div><small>Live-trained forecast Brier</small><strong>${error(experience?.adapted)}</strong><span>50–50 odds score 0.250</span></div>
+    </div>
+    <p class="batch-note">The test scores both forecasts before the model learns the outcome. Each scored window covers a separate price move.</p>
+  </section>`;
 }
 
 function renderReturnValidation(horizon) {

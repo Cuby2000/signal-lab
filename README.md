@@ -69,6 +69,12 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - The Watchlist shows the model's directional odds when it withholds a directional call. Confidence sorting uses the odds from every active forecast.
 - **Model → Validation** distinguishes a horizon that needs more evidence from one whose results have failed to qualify a confidence threshold. **Live training** separates the latest check from cumulative replay activity.
 
+## Signal Lab 2.2
+
+- The adaptive specialists now learn from completed live forecasts. The app keeps their issued probabilities, scores them before learning from the close, and saves the live learner separately from historical replay checkpoints. Retained forecasts with outcomes beyond the historical model's training cutoff can supply initial lessons.
+- **Model → Validation → Learning from live outcomes** shows lessons used, the change in the adaptive odds for the latest lesson, and matched Brier scores. The live-trained combination contributes to displayed odds after it beats the incumbent and 50–50 odds on enough separate live windows.
+- The original directional learner discounts overlapping windows. A one-hour return lesson can wait for a late minute entry candle instead of losing the window.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.

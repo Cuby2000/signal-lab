@@ -209,6 +209,10 @@ final class HistoricalTraining {
         return published == null ? null : published.adaptive;
     }
 
+    long modelThrough() {
+        return published == null ? 0 : Math.max(published.checkedAt, published.cursor);
+    }
+
     ForecastQuality quality() {
         if (published != null && published.quality.count() > 0) return published.quality;
         return walk == null ? null : walk.quality;

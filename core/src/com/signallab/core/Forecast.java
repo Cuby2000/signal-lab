@@ -13,6 +13,7 @@ final class Forecast {
     final String signal;
     final boolean marketSpike;
     final ReturnModel.Estimate netReturn, paperReturn;
+    final LiveLearning.Prediction experience;
     final double[] features, drivers;
     final int headlines;
     private final Evidence evidence;
@@ -36,22 +37,31 @@ final class Forecast {
     Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
              AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical,
              ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
-        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference),
-            live, historical, netReturn, paperReturn, paperCutoff);
+        this(bar, issued, target, features, headlines, model, horizon, adaptive, preference, live, historical,
+            netReturn, paperReturn, paperCutoff, null);
     }
 
-    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence,
-                     ForecastQuality live, ForecastQuality historical, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
-        this(bar.at, issued, target, bar.close, evidence.calibrated(),
-            model.estimateClose(bar.close, evidence.calibrated()), features,
-            model.contributions(features, evidence.newsInfluence), headlines, evidence,
+    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
+             AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical,
+             ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff, LiveLearning learner) {
+        this(bar, issued, target, features, headlines, model, live, historical, netReturn, paperReturn, paperCutoff,
+            new IssuedCall(new Evidence(model, features, horizon, adaptive, preference), features, learner));
+    }
+
+    private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model,
+                     ForecastQuality live, ForecastQuality historical, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn,
+                     long paperCutoff, IssuedCall call) {
+        this(bar.at, issued, target, bar.close, call.probability, model.estimateClose(bar.close, call.probability), features,
+            model.contributions(features, call.evidence.newsInfluence), headlines, call.evidence,
             live == null ? 1 : (live.count() >= ForecastQuality.MINIMUM_CHECKS || historical == null ? live.threshold() : historical.threshold()),
-            interval(model.estimateClose(bar.close, evidence.calibrated()), live, historical), null, netReturn, paperReturn, paperCutoff);
+            interval(model.estimateClose(bar.close, call.probability), live, historical), null, netReturn, paperReturn, paperCutoff,
+            call.experience);
     }
 
     private Forecast(long reference, long issued, long target, double price, double probability, double estimate,
                      double[] features, double[] drivers, int headlines, Evidence evidence, double gate,
-                     double[] interval, String savedSignal, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
+                     double[] interval, String savedSignal, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn,
+                     long paperCutoff, LiveLearning.Prediction experience) {
         this.reference = reference;
         this.issued = issued;
         this.target = target;
@@ -66,6 +76,7 @@ final class Forecast {
         this.netReturn = netReturn;
         this.paperReturn = paperReturn;
         this.paperCutoff = paperCutoff;
+        this.experience = experience;
         this.lower = interval == null ? Double.NaN : interval[0];
         this.upper = interval == null ? Double.NaN : interval[1];
         marketSpike = features.length > LearningModel.RELATIVE_VOLUME && ReturnTraining.marketSpike(features);
@@ -106,7 +117,7 @@ final class Forecast {
             factors.put(new JSONObject().put("label", LearningModel.SIGNALS[i])
                 .put("value", drivers[i]).put("signal", features[i + 1]));
         }
-        return fields().put("factors", factors);
+        return fields().put("factors", factors).put("experience", experience == null ? JSONObject.NULL : experience.view());
     }
 
     private JSONObject fields() throws JSONException {
@@ -126,7 +137,8 @@ final class Forecast {
     JSONObject json() throws JSONException {
         return fields().put("features", LearningModel.vector(features))
             .put("drivers", LearningModel.vector(drivers))
-            .put("paperReturn", paperReturn == null ? JSONObject.NULL : paperReturn.json()).put("paperCutoff", paperCutoff);
+            .put("paperReturn", paperReturn == null ? JSONObject.NULL : paperReturn.json()).put("paperCutoff", paperCutoff)
+            .put("experience", experience == null ? JSONObject.NULL : experience.json());
     }
 
     static Forecast read(JSONObject data) throws JSONException {
@@ -148,10 +160,24 @@ final class Forecast {
             data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")), data.optDouble("gate", 1),
             data.isNull("lower") || data.isNull("upper") ? null : new double[] {data.getDouble("lower"), data.getDouble("upper")},
             data.optString("signal", "neutral"), ReturnModel.Estimate.read(data.optJSONObject("netReturn")),
-            ReturnModel.Estimate.read(data.optJSONObject("paperReturn")), data.optLong("paperCutoff"));
+            ReturnModel.Estimate.read(data.optJSONObject("paperReturn")), data.optLong("paperCutoff"),
+            LiveLearning.Prediction.read(data.optJSONObject("experience")));
         result.status = data.getString("status");
         result.actual = data.optDouble("actual", 0);
         return result;
+    }
+
+    private static final class IssuedCall {
+        final Evidence evidence;
+        final LiveLearning.Prediction experience;
+        final double probability;
+
+        IssuedCall(Evidence evidence, double[] features, LiveLearning learner) {
+            this.evidence = evidence;
+            double incumbent = evidence.calibrated();
+            experience = learner == null ? null : learner.predict(features, incumbent);
+            probability = experience == null ? incumbent : experience.probability();
+        }
     }
 
     private static final class Evidence {

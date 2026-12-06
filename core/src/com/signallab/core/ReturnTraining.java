@@ -42,8 +42,12 @@ final class ReturnTraining {
             archiveRevision = revision;
         }
         int learned = 0;
+        long availableMinutes = minutes.isEmpty() ? 0 : minutes.get(minutes.size() - 1).at;
         int ref = Math.max(LearningModel.WARMUP, series.atOrAfter(cursor));
         for (; ref + horizon.bars <= limit; ref++) {
+            // The hourly close can arrive before its minute entry archive. Keep
+            // this window pending so the next update can learn from it.
+            if (horizon == Horizon.ONE_HOUR && availableMinutes < earliestCryptoEntry(horizon, bars.get(ref).at)) break;
             Sample sample = sample(horizon, series, minutes, ref, limit);
             if (sample == null) continue;
             current.learn(market, sample.features, sample.reference, sample.entry, sample.exit);
@@ -53,7 +57,7 @@ final class ReturnTraining {
         progress.returnLabels(learned % 64);
         cursor = bars.get(ref).at;
         checkedAt = bars.get(limit).at;
-        minuteAt = minutes.isEmpty() ? 0 : minutes.get(minutes.size() - 1).at;
+        minuteAt = availableMinutes;
         long interval = (horizon.minute ? 1 : horizon.crypto ? 14 : 30) * Market.DAY;
         if ((verification == null || checkedAt - verification.end >= interval) &&
             current.samples() >= MIN_TRAIN + 2 * MIN_EVALUATION) {

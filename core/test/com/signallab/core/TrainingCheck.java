@@ -35,6 +35,9 @@ public final class TrainingCheck {
         paperTradingUsesFutureObservedFills();
         provesTradeCostsAndFrozenBook();
         forwardTestKeepsOriginalPredictionsAndFirstFill();
+        liveExperienceLearnsAndSurvivesCheckpoints();
+        liveCandidateNeedsIndependentEvidence();
+        hourlyReturnsWaitForMinuteEntry();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -540,6 +543,100 @@ public final class TrainingCheck {
         Forecast forecast = new Forecast(reference, issued, target, new double[LearningModel.FEATURE_COUNT], 0,
             new LearningModel(), horizon);
         return forecast.json().put("netReturn", new ReturnModel.Estimate(close, close - 2, close + 2).json());
+    }
+
+    private static void liveExperienceLearnsAndSurvivesCheckpoints() throws Exception {
+        Horizon horizon = Horizon.FOUR_HOURS;
+        long firstAt = 80 * Market.DAY;
+        Bar first = new Bar(firstAt, 100, 101, 99, 100, 1);
+        Bar second = new Bar(firstAt + Market.HOUR, 100, 102, 99, 101, 1);
+        double[] features = new double[LearningModel.FEATURE_COUNT];
+        features[0] = 1;
+        features[1] = 0.8;
+        HorizonState state = new HorizonState(horizon);
+        state.model = new LearningModel();
+        state.model.baselineSamples = 40;
+        state.issue(Market.BTC, Collections.singletonList(first), first.at + 1000, features, 0);
+        Forecast issued = state.latest();
+        assert issued.experience.guess.probability == 0.5;
+        state.issue(Market.BTC, Collections.singletonList(second), second.at + 1000, features, 0);
+
+        HorizonState restored = new HorizonState(horizon);
+        restored.read(state.write(new JSONObject()));
+        assert restored.forecasts.get(0).experience.guess.probability == issued.experience.guess.probability;
+        Bar firstActual = new Bar(horizon.target(firstAt), 102, 109, 102, 108, 1);
+        restored.settle(Collections.singletonList(firstActual), firstActual.at);
+        restored.settle(Collections.singletonList(firstActual), firstActual.at + 1);
+        JSONObject learning = restored.view().getJSONObject("quality").getJSONObject("experience");
+        assert learning.getInt("lessons") == 1 && learning.getInt("checks") == 1;
+        assert learning.getDouble("after") > learning.getDouble("before");
+        assert restored.forecasts.get(0).probability == issued.probability;
+
+        Bar secondActual = new Bar(horizon.target(second.at), 108, 110, 106, 109, 1);
+        restored.settle(Collections.singletonList(secondActual), secondActual.at);
+        assert restored.model.resolved.total == 2;
+        assert restored.model.recentWeight < 1.3;
+
+        HorizonState checkpoint = restored.withTraining(restored.training.copy());
+        checkpoint.issue(Market.BTC, Collections.singletonList(secondActual), secondActual.at + 1000, features, 0);
+        assert checkpoint.latest().experience.guess.probability > issued.experience.guess.probability;
+        assert checkpoint.view().getJSONObject("quality").getJSONObject("experience").getInt("lessons") == 1;
+        HorizonState reloaded = new HorizonState(horizon);
+        reloaded.read(checkpoint.write(new JSONObject()));
+        assert reloaded.view().getJSONObject("quality").getJSONObject("experience").toString()
+            .equals(checkpoint.view().getJSONObject("quality").getJSONObject("experience").toString());
+
+        JSONObject older = checkpoint.write(new JSONObject());
+        older.remove("liveExperience");
+        for (int i = 0; i < older.getJSONArray("forecasts").length(); i++) {
+            older.getJSONArray("forecasts").getJSONObject(i).remove("experience");
+        }
+        HorizonState migrated = new HorizonState(horizon);
+        migrated.read(older);
+        JSONObject migratedExperience = migrated.view().getJSONObject("quality").getJSONObject("experience");
+        assert migratedExperience.getInt("lessons") == 1;
+        assert migratedExperience.getInt("checks") == 0;
+        assert migrated.model.resolved.total == restored.model.resolved.total;
+    }
+
+    private static void liveCandidateNeedsIndependentEvidence() throws Exception {
+        Horizon horizon = Horizon.ONE_HOUR;
+        double[] inputs = new double[LearningModel.FEATURE_COUNT];
+        inputs[0] = 1;
+        inputs[1] = 0.8;
+        long start = 90 * Market.DAY;
+        LiveLearning learner = new LiveLearning(null, 0L);
+        for (int i = 0; i < LiveLearning.MIN_CHECKS; i++) {
+            long reference = start + i * Market.HOUR;
+            Bar anchor = new Bar(reference, 100, 101, 99, 100, 1);
+            Forecast forecast = new Forecast(anchor, reference + 1000, horizon.target(reference), inputs, 0,
+                new LearningModel(), horizon, null, ForecastComparison.Preference.ORIGINAL, null, null, null, null, 0, learner);
+            assert !forecast.experience.used;
+            forecast.status = "correct";
+            forecast.actual = 102;
+            assert learner.learn(forecast);
+            assert !learner.learn(forecast);
+        }
+        LiveLearning.Prediction accepted = learner.predict(inputs, 0.5);
+        assert accepted.used && accepted.candidate > accepted.incumbent;
+        assert LiveLearning.read(learner.json()).predict(inputs, 0.5).probability() == accepted.probability();
+    }
+
+    private static void hourlyReturnsWaitForMinuteEntry() throws Exception {
+        List<Bar> hourly = candles(32);
+        Horizon horizon = Horizon.ONE_HOUR;
+        ReplaySeries replay = series(hourly);
+        ReturnTraining returns = new ReturnTraining();
+        assert returns.update(Market.BTC, horizon, replay, Collections.emptyList(), 0, monitor(horizon)) == 0;
+        returns = ReturnTraining.read(returns.json());
+        Bar anchor = hourly.get(LearningModel.WARMUP);
+        long entryAt = anchor.at + 2 * Market.MINUTE;
+        List<Bar> minutes = Collections.singletonList(new Bar(entryAt, 99, 103, 98, 100, 3));
+        assert returns.needed(hourly, minutes, horizon, 0);
+        assert returns.update(Market.BTC, horizon, replay, minutes, 0, monitor(horizon)) == 1;
+        assert returns.view(horizon).getInt("labels") == 1;
+        assert !returns.needed(hourly, minutes, horizon, 0);
+        assert returns.update(Market.BTC, horizon, replay, minutes, 0, monitor(horizon)) == 0;
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

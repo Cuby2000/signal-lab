@@ -30,6 +30,7 @@ final class LearningModel {
     double priceError;
     double recentError;
     double recentWeight;
+    private long liveThrough;
 
     LearningModel() {
         weights[NEWS] = 0.25;
@@ -52,7 +53,7 @@ final class LearningModel {
             if (target.close != anchor.close) {
                 boolean up = target.close > anchor.close;
                 if (model.baselineSamples >= 12) model.validation.add(model.calibrate(raw, horizon), up);
-                model.update(features, up, 1, false);
+                model.update(features, up, 1, false, 1);
                 model.baselineSamples++;
             }
             i += horizon.bars - 1;
@@ -172,13 +173,18 @@ final class LearningModel {
 
     void learn(Forecast forecast, boolean up) {
         resolved.add(forecast.probability, up);
+        long duration = forecast.target - forecast.reference;
+        long unseen = forecast.target - Math.max(liveThrough, forecast.reference);
+        liveThrough = Math.max(liveThrough, forecast.target);
+        double importance = duration > 0 ? Math.max(0, (double) unseen / duration) : 0;
         double delta = forecast.probability - (up ? 1 : 0);
-        recentError = 0.93 * recentError + delta * delta;
-        recentWeight = 0.93 * recentWeight + 1;
+        double memory = Math.pow(0.93, importance);
+        recentError = memory * recentError + importance * delta * delta;
+        recentWeight = memory * recentWeight + importance;
         if (Double.isFinite(forecast.priceOnly) && Double.isFinite(forecast.withNews)) {
             newsScore.add(forecast.priceOnly, forecast.withNews, up);
         }
-        update(forecast.features, up, 1.6, true);
+        if (importance > 0) update(forecast.features, up, 1.6, true, importance);
     }
 
     void learnTrial(double[] features, Bar reference, Bar outcome, double predicted) {
@@ -186,26 +192,26 @@ final class LearningModel {
         if (outcome.close == reference.close) return;
         boolean up = outcome.close > reference.close;
         validation.add(predicted, up);
-        update(features, up, 1, false);
+        update(features, up, 1, false, 1);
         baselineSamples++;
     }
 
-    private void update(double[] features, boolean up, double rate, boolean live) {
+    private void update(double[] features, boolean up, double rate, boolean live, double importance) {
         double target = up ? 1 : 0;
         double priceResidual = target - priceProbability(features);
         double newsResidual = target - newsProbability(features, 1);
         for (int i = 0; i < NEWS; i++) {
-            updateWeight(i, features[i], priceResidual, rate, live);
+            updateWeight(i, features[i], priceResidual, rate, live, importance);
         }
-        if (Math.abs(features[NEWS]) >= 0.02) updateWeight(NEWS, features[NEWS], newsResidual, rate, live);
-        if (features[EVENT] >= 0.02) updateWeight(EVENT, features[EVENT], newsResidual, rate, live);
+        if (Math.abs(features[NEWS]) >= 0.02) updateWeight(NEWS, features[NEWS], newsResidual, rate, live, importance);
+        if (features[EVENT] >= 0.02) updateWeight(EVENT, features[EVENT], newsResidual, rate, live, importance);
     }
 
-    private void updateWeight(int index, double feature, double residual, double rate, boolean live) {
+    private void updateWeight(int index, double feature, double residual, double rate, boolean live, double importance) {
         double gradient = rate * (residual * feature - 0.012 * weights[index]);
-        double memory = live ? 0.985 : 1;
-        squaredGradient[index] = Math.max(1, memory * squaredGradient[index] + gradient * gradient);
-        weights[index] = Math.max(-8, Math.min(8, weights[index] + 0.65 * gradient / Math.sqrt(squaredGradient[index])));
+        double memory = live ? Math.pow(0.985, importance) : 1;
+        squaredGradient[index] = Math.max(1, memory * squaredGradient[index] + importance * gradient * gradient);
+        weights[index] = Math.max(-8, Math.min(8, weights[index] + 0.65 * importance * gradient / Math.sqrt(squaredGradient[index])));
     }
 
     double[] contributions(double[] features, double influence) {
@@ -228,7 +234,7 @@ final class LearningModel {
 
     JSONObject json() throws JSONException {
         return stats().put("weights", vector(weights)).put("gradient", vector(squaredGradient))
-            .put("recentError", recentError).put("recentWeight", recentWeight);
+            .put("recentError", recentError).put("recentWeight", recentWeight).put("liveThrough", liveThrough);
     }
 
     static LearningModel read(JSONObject object) throws JSONException {
@@ -247,6 +253,7 @@ final class LearningModel {
         model.priceError = object.optDouble("priceError", 0);
         model.recentError = object.optDouble("recentError", 0);
         model.recentWeight = object.optDouble("recentWeight", 0);
+        model.liveThrough = object.optLong("liveThrough");
         model.validation.read(object.getJSONObject("validation"));
         model.resolved.read(object.getJSONObject("resolved"));
         model.newsScore.read(object.optJSONObject("newsScore"));

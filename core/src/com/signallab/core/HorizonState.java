@@ -15,6 +15,7 @@ final class HorizonState {
     ForecastQuality liveQuality = new ForecastQuality();
     LearningModel model;
     private ForwardReturns returnQuality = new ForwardReturns();
+    private LiveLearning experience;
 
     HorizonState(Horizon horizon) {
         this.horizon = horizon;
@@ -27,6 +28,7 @@ final class HorizonState {
         copy.liveComparison = liveComparison;
         copy.liveQuality = liveQuality;
         copy.returnQuality = returnQuality;
+        copy.experience = experience;
         copy.training = updated;
         return copy;
     }
@@ -43,11 +45,18 @@ final class HorizonState {
         long target = horizon.target(reference.at);
         if (target - now < (horizon.minute ? 8_000 : 5 * Market.MINUTE)) return;
         if (model.moveSamples == 0) model.seedMoves(horizon, bars, bars.size() - 1);
+        prepareExperience();
         forecasts.add(new Forecast(reference, now, target, inputs, headlines, model, horizon,
             training.model(), training.preference(liveComparison), liveQuality, training.quality(),
             training.returns.forecast(market, reference.close, inputs), training.returns.paper(market, reference.close, inputs, now),
-            training.returns.verificationEnd()));
+            training.returns.verificationEnd(), experience));
         while (forecasts.size() > 240 && !forecasts.get(0).status.equals("pending")) forecasts.remove(0);
+    }
+
+    private void prepareExperience() {
+        if (experience != null) return;
+        experience = new LiveLearning(training.model(), training.modelThrough());
+        for (Forecast forecast : forecasts) experience.learn(forecast);
     }
 
     void settle(List<Bar> bars, long now) {
@@ -58,7 +67,9 @@ final class HorizonState {
                 liveQuality.add(forecast.reference, forecast.target, forecast.probability, forecast.estimate, forecast.price,
                     actual.close, forecast.lower, forecast.upper);
                 returnQuality.add(forecast, actual.close);
+                prepareExperience();
                 forecast.settle(actual.close, model);
+                experience.learn(forecast);
                 forecast.compare(liveComparison);
             } else if (now - forecast.target > horizon.closeGrace()) {
                 forecast.status = "unavailable";
@@ -98,7 +109,8 @@ final class HorizonState {
             .put("replayNewsScore", training.newsComparison())
             .put("adaptive", new JSONObject().put("history", training.comparison())
                 .put("live", liveComparison.view()).put("influence", preference.weight).put("method", preference.method.name()))
-            .put("quality", training.qualityView().put("live", liveQuality.view()))
+            .put("quality", training.qualityView().put("live", liveQuality.view())
+                .put("experience", experience == null ? JSONObject.NULL : experience.view()))
             .put("training", training.view()).put("returnModel", training.returns.view(horizon).put("live", returnQuality.view()));
     }
 
@@ -108,7 +120,8 @@ final class HorizonState {
         return data.put("forecasts", history).put("training", training.json())
             .put("adaptiveLive", liveComparison.json())
             .put("liveQuality", liveQuality.json()).put("returnQuality", returnQuality.json())
-            .put("model", model == null ? null : model.json());
+            .put("model", model == null ? null : model.json())
+            .put("liveExperience", experience == null ? JSONObject.NULL : experience.json());
     }
 
     void read(JSONObject data) throws JSONException {
@@ -121,6 +134,9 @@ final class HorizonState {
         JSONObject savedModel = data.optJSONObject("model");
         if (savedModel != null) model = LearningModel.read(savedModel);
         if (model == null && !forecasts.isEmpty()) throw new JSONException("Missing model for forecast horizon");
+        JSONObject savedExperience = data.optJSONObject("liveExperience");
+        if (savedExperience != null) experience = LiveLearning.read(savedExperience);
+        else if (!forecasts.isEmpty()) prepareExperience();
     }
 
     private static final class ForwardReturns {
