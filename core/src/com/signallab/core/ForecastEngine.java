@@ -49,6 +49,8 @@ public final class ForecastEngine {
     private final Store store;
     private final Store paperStore;
     private PaperPortfolio paper;
+    private PaperAudit paperAudit = new PaperAudit();
+    private boolean paperAuditDirty;
     private boolean paperDirty;
     private boolean paperReadable = true;
     private final MarketFeeds feeds = new MarketFeeds();
@@ -118,8 +120,9 @@ public final class ForecastEngine {
     }
 
     public synchronized String paperStatus(boolean demo) throws JSONException {
-        if (demo) return new PaperPortfolio(System.currentTimeMillis()).view().put("demo", true).toString();
-        return paper.view().put("demo", false).put("readable", paperReadable).put("saving", paperDirty).toString();
+        if (demo) return new PaperPortfolio(System.currentTimeMillis()).view().put("demo", true).put("audit", paperAudit.view()).toString();
+        return paper.view().put("demo", false).put("readable", paperReadable).put("saving", paperDirty)
+            .put("audit", paperAudit.view()).toString();
     }
 
     public synchronized void setPaperEnabled(boolean enabled) throws IOException, JSONException {
@@ -159,7 +162,7 @@ public final class ForecastEngine {
         if (!paperReadable || !stateReadable) return;
         try {
             savePaper();
-            paperDirty = paper.advance(live, now);
+            paperDirty = paper.advance(live, now, paperAudit::allows);
             savePaper();
         } catch (IOException | JSONException unavailable) {
             paperDirty = true;
@@ -277,6 +280,7 @@ public final class ForecastEngine {
         persist(next, changed);
         live.putAll(next);
         importRevision++;
+        paperAuditDirty = true;
         trainingNote = "Historical candles imported.";
     }
 
@@ -306,9 +310,13 @@ public final class ForecastEngine {
     }
 
     private boolean hasTrainingWork() {
+        if (paperAuditDirty) return true;
         for (InstrumentState instrument : live.values()) {
+            List<Bar> minutes = instrument.trainingBars(Horizon.ONE_MINUTE);
             for (HorizonState state : instrument.horizons.values()) {
-                if (state.training.needed(instrument.trainingBars(state.horizon), state.horizon)) return true;
+                List<Bar> bars = instrument.trainingBars(state.horizon);
+                if (state.training.needed(bars, state.horizon) ||
+                    state.training.returnsNeeded(bars, minutes, state.horizon)) return true;
             }
         }
         return false;
@@ -328,15 +336,22 @@ public final class ForecastEngine {
                 InstrumentState leader = source.get(leaderFor(market));
                 Map<Long, ReplaySeries> datasets = new HashMap<>();
                 EnumMap<Horizon, HistoricalTraining> updated = new EnumMap<>(Horizon.class);
+                List<Bar> minutes = instrument.trainingBars(Horizon.ONE_MINUTE);
                 for (HorizonState state : instrument.horizons.values()) {
                     batch.focus(market, state.horizon);
                     List<Bar> bars = instrument.trainingBars(state.horizon);
                     String status = state.training.status(bars, state.horizon);
-                    if (state.training.needed(bars, state.horizon) || (rebuild && bars.size() > LearningModel.WARMUP + state.horizon.bars)) {
+                    boolean returnsNeeded = state.training.returnsNeeded(bars, minutes, state.horizon);
+                    if (returnsNeeded || state.training.needed(bars, state.horizon) || (rebuild && bars.size() > LearningModel.WARMUP + state.horizon.bars)) {
                         ReplaySeries series = datasets.computeIfAbsent(state.horizon.step,
                             step -> new ReplaySeries(step, bars, instrument.timeline, leader.trainingBars(state.horizon)));
                         HistoricalTraining copy = state.training.copy();
                         if (rebuild) copy.restart();
+                        if (returnsNeeded) {
+                            batch.phase("returns");
+                            examples += copy.replayReturns(market, state.horizon, series, minutes, batch);
+                            batch.phase("replaying");
+                        }
                         int windows = 0;
                         while (copy.needed(bars, state.horizon)) {
                             windows += copy.replay(state.horizon, series, now, batch);
@@ -353,7 +368,13 @@ public final class ForecastEngine {
                     return;
                 }
             }
-            finishTraining(revision, imported, examples, batch);
+            EnumMap<Market, InstrumentState> snapshot = auditState(revision, imported);
+            PaperAudit completed = null;
+            if (snapshot != null) {
+                batch.phase("paperAudit");
+                completed = PaperAudit.run(snapshot);
+            }
+            finishTraining(revision, imported, examples, batch, completed);
         } catch (Exception error) {
             synchronized (this) {
                 if (stateRevision == revision && importRevision == imported) {
@@ -377,16 +398,29 @@ public final class ForecastEngine {
         next.put(market, updated);
         persist(next, EnumSet.of(market));
         live.put(market, updated);
+        for (Horizon horizon : results.keySet()) {
+            ReturnTraining.Result earlier = previous.horizons.get(horizon).training.returns.verification();
+            ReturnTraining.Result later = updated.horizons.get(horizon).training.returns.verification();
+            if (later != null && (earlier == null || later.end > earlier.end)) paperAuditDirty = true;
+        }
         batch.saved();
         return true;
     }
 
-    private synchronized void finishTraining(long revision, long imported, int examples, TrainingProgress batch) {
+    private synchronized EnumMap<Market, InstrumentState> auditState(long revision, long imported) {
+        return !paperAuditDirty || revision != stateRevision || imported != importRevision ? null : new EnumMap<>(live);
+    }
+
+    private synchronized void finishTraining(long revision, long imported, int examples, TrainingProgress batch, PaperAudit completedAudit) {
         if (revision != stateRevision || imported != importRevision) {
             batch.phase("superseded");
             return;
         }
-        trainingNote = examples > 0 ? "Last batch learned from " + batch.lessons() + " chart windows."
+        if (completedAudit != null) {
+            paperAudit = completedAudit;
+            paperAuditDirty = false;
+        }
+        trainingNote = examples > 0 ? "Training batch saved."
             : "See Data readiness for the status of each market and horizon.";
         batch.phase(examples > 0 ? "complete" : "empty");
     }
@@ -442,14 +476,15 @@ public final class ForecastEngine {
     }
 
     private void checkPaperQuotes(Set<Market> markets, long now, long revision) {
-        if (!paperReadable || !paper.active()) return;
+        if (!paperReadable || !paper.active() || !paperAudit.passed()) return;
         for (Market market : markets) {
             InstrumentState instrument = live.get(market);
             if (now - paperQuoteAttempts.getOrDefault(market, 0L) < 15_000) continue;
             for (HorizonState state : instrument.horizons.values()) {
                 Forecast forecast = state.latest();
-                if (!state.horizon.minute || forecast == null || "neutral".equals(forecast.signal) ||
-                    forecast.target <= now || now - forecast.issued > 25_000) continue;
+                if (!state.horizon.minute || forecast == null || forecast.paperReturn == null || forecast.marketSpike ||
+                    !paperAudit.allows(market, state.horizon, forecast.paperCutoff) ||
+                    forecast.target <= now || now - forecast.issued > 2 * Market.MINUTE) continue;
                 paperQuoteAttempts.put(market, now);
                 CompletableFuture.runAsync(() -> pollQuote(market, instrument.bars, revision), workers);
                 break;
@@ -613,7 +648,9 @@ public final class ForecastEngine {
         }
     }
 
-    private void loadState(EnumMap<Market, InstrumentState> instruments) {
+    private void loadState(EnumMap<Market, InstrumentState> instruments) throws JSONException {
+        paperAudit = PaperAudit.run(instruments);
+        paperAuditDirty = false;
         live.putAll(instruments);
         lastAttempt = 0;
         for (InstrumentState instrument : instruments.values()) {

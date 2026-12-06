@@ -7,11 +7,12 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class Forecast {
-    final long reference, issued, target;
+    final long reference, issued, target, paperCutoff;
     final double price, probability, estimate, priceOnly, withNews;
     final double lower, upper, gate;
     final String signal;
     final boolean marketSpike;
+    final ReturnModel.Estimate netReturn, paperReturn;
     final double[] features, drivers;
     final int headlines;
     private final Evidence evidence;
@@ -29,21 +30,28 @@ final class Forecast {
 
     Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
              AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical) {
-        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference), live, historical);
+        this(bar, issued, target, features, headlines, model, horizon, adaptive, preference, live, historical, null, null, 0);
+    }
+
+    Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Horizon horizon,
+             AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical,
+             ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
+        this(bar, issued, target, features, headlines, model, new Evidence(model, features, horizon, adaptive, preference),
+            live, historical, netReturn, paperReturn, paperCutoff);
     }
 
     private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model, Evidence evidence,
-                     ForecastQuality live, ForecastQuality historical) {
+                     ForecastQuality live, ForecastQuality historical, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
         this(bar.at, issued, target, bar.close, evidence.calibrated(),
             model.estimateClose(bar.close, evidence.calibrated()), features,
             model.contributions(features, evidence.newsInfluence), headlines, evidence,
             live == null ? 1 : (live.count() >= 42 || historical == null ? live.threshold() : historical.threshold()),
-            interval(model.estimateClose(bar.close, evidence.calibrated()), live, historical), null);
+            interval(model.estimateClose(bar.close, evidence.calibrated()), live, historical), null, netReturn, paperReturn, paperCutoff);
     }
 
     private Forecast(long reference, long issued, long target, double price, double probability, double estimate,
                      double[] features, double[] drivers, int headlines, Evidence evidence, double gate,
-                     double[] interval, String savedSignal) {
+                     double[] interval, String savedSignal, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff) {
         this.reference = reference;
         this.issued = issued;
         this.target = target;
@@ -55,10 +63,12 @@ final class Forecast {
         this.headlines = headlines;
         this.evidence = evidence;
         this.gate = gate;
+        this.netReturn = netReturn;
+        this.paperReturn = paperReturn;
+        this.paperCutoff = paperCutoff;
         this.lower = interval == null ? Double.NaN : interval[0];
         this.upper = interval == null ? Double.NaN : interval[1];
-        marketSpike = features.length > LearningModel.RELATIVE_VOLUME && features[LearningModel.VOLATILITY] > 0.52
-            && features[LearningModel.RELATIVE_VOLUME] > 0.62 && Math.abs(features[1]) > 0.70;
+        marketSpike = features.length > LearningModel.RELATIVE_VOLUME && ReturnTraining.marketSpike(features);
         signal = savedSignal != null ? savedSignal : marketSpike || ForecastQuality.confidence(probability) < gate ?
             "neutral" : probability > 0.5 ? "up" : "down";
         priceOnly = evidence == null ? Double.NaN : evidence.priceOnly;
@@ -109,12 +119,14 @@ final class Forecast {
             .put("leaderSignal", features.length > LearningModel.LEADER ? features[LearningModel.LEADER] : 0)
             .put("actual", actual).put("headlines", headlines)
             .put("regime", AdaptiveModel.regimeLabel(features))
-            .put("evidence", evidence == null ? JSONObject.NULL : evidence.json());
+            .put("evidence", evidence == null ? JSONObject.NULL : evidence.json())
+            .put("netReturn", netReturn == null ? JSONObject.NULL : netReturn.json());
     }
 
     JSONObject json() throws JSONException {
         return fields().put("features", LearningModel.vector(features))
-            .put("drivers", LearningModel.vector(drivers));
+            .put("drivers", LearningModel.vector(drivers))
+            .put("paperReturn", paperReturn == null ? JSONObject.NULL : paperReturn.json()).put("paperCutoff", paperCutoff);
     }
 
     static Forecast read(JSONObject data) throws JSONException {
@@ -135,7 +147,8 @@ final class Forecast {
             data.optDouble("estimate", Double.NaN), features, drivers,
             data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")), data.optDouble("gate", 1),
             data.isNull("lower") || data.isNull("upper") ? null : new double[] {data.getDouble("lower"), data.getDouble("upper")},
-            data.optString("signal", "neutral"));
+            data.optString("signal", "neutral"), ReturnModel.Estimate.read(data.optJSONObject("netReturn")),
+            ReturnModel.Estimate.read(data.optJSONObject("paperReturn")), data.optLong("paperCutoff"));
         result.status = data.getString("status");
         result.actual = data.optDouble("actual", 0);
         return result;

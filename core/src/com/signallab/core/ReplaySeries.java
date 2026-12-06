@@ -56,6 +56,10 @@ final class ReplaySeries {
         return target <= limit && featureWindow[reference] >= 29 && consecutive[target] > horizon.bars;
     }
 
+    boolean continuousTarget(int reference, Horizon horizon) {
+        return featureWindow[reference + horizon.bars] > horizon.bars;
+    }
+
     double[] inputs(int reference, NewsTimeline.Signal news) {
         double[] features = technicalAt(reference).clone();
         features[LearningModel.NEWS] = news.value;

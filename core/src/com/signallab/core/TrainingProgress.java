@@ -15,7 +15,7 @@ final class TrainingProgress {
     private final List<Trial> recentTrials = new ArrayList<>();
     private String phase;
     private long ended;
-    private int completed, examples, scored, trained, skipped, checkpoints;
+    private int completed, examples, scored, trained, skipped, checkpoints, returnLabels;
     private double modelError, legacyError, baselineError;
     private Run current;
     private Trial trial;
@@ -30,6 +30,10 @@ final class TrainingProgress {
         phase = "replaying";
         current = new Run(market.name(), horizon.label);
         runs.add(current);
+    }
+
+    synchronized void returnLabels(int count) {
+        returnLabels += count;
     }
 
     synchronized void trained(int count) {
@@ -117,7 +121,7 @@ final class TrainingProgress {
         return new JSONObject().put("started", started).put("phase", phase).put("elapsed", elapsed)
             .put("market", current == null ? "" : current.market).put("horizon", current == null ? "" : current.horizon)
             .put("completed", completed).put("total", total).put("examples", examples).put("scored", scored)
-            .put("trained", trained).put("skipped", skipped).put("checkpoints", checkpoints)
+            .put("trained", trained).put("returnLabels", returnLabels).put("skipped", skipped).put("checkpoints", checkpoints)
             .put("meanError", scored == 0 ? JSONObject.NULL : modelError / scored)
             .put("legacyError", scored == 0 ? JSONObject.NULL : legacyError / scored)
             .put("baselineError", scored == 0 ? JSONObject.NULL : baselineError / scored)

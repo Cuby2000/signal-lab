@@ -14,6 +14,7 @@ final class HorizonState {
     ForecastComparison liveComparison = new ForecastComparison();
     ForecastQuality liveQuality = new ForecastQuality();
     LearningModel model;
+    private ForwardReturns returnQuality = new ForwardReturns();
 
     HorizonState(Horizon horizon) {
         this.horizon = horizon;
@@ -25,6 +26,7 @@ final class HorizonState {
         copy.model = model;
         copy.liveComparison = liveComparison;
         copy.liveQuality = liveQuality;
+        copy.returnQuality = returnQuality;
         copy.training = updated;
         return copy;
     }
@@ -33,7 +35,7 @@ final class HorizonState {
         return model == null || model.baselineSamples < 12 && model.resolved.total == 0 && forecasts.isEmpty();
     }
 
-    void issue(List<Bar> bars, long now, double[] inputs, int headlines) {
+    void issue(Market market, List<Bar> bars, long now, double[] inputs, int headlines) {
         if (model == null || model.baselineSamples < 12) return;
         Bar reference = bars.get(bars.size() - 1);
         Forecast previous = latest();
@@ -42,7 +44,9 @@ final class HorizonState {
         if (target - now < (horizon.minute ? 8_000 : 5 * Market.MINUTE)) return;
         if (model.moveSamples == 0) model.seedMoves(horizon, bars, bars.size() - 1);
         forecasts.add(new Forecast(reference, now, target, inputs, headlines, model, horizon,
-            training.model(), training.preference(liveComparison), liveQuality, training.quality()));
+            training.model(), training.preference(liveComparison), liveQuality, training.quality(),
+            training.returns.forecast(market, reference.close, inputs), training.returns.paper(market, reference.close, inputs, now),
+            training.returns.verificationEnd()));
         while (forecasts.size() > 240 && !forecasts.get(0).status.equals("pending")) forecasts.remove(0);
     }
 
@@ -53,6 +57,7 @@ final class HorizonState {
             if (actual != null) {
                 liveQuality.add(forecast.reference, forecast.target, forecast.probability, forecast.estimate, forecast.price,
                     actual.close, forecast.lower, forecast.upper);
+                returnQuality.add(forecast, actual.close);
                 forecast.settle(actual.close, model);
                 forecast.compare(liveComparison);
             } else if (now - forecast.target > (horizon.minute ? 3 * Market.HOUR : horizon.crypto ? Market.DAY : 4 * Market.DAY)) {
@@ -94,7 +99,7 @@ final class HorizonState {
             .put("adaptive", new JSONObject().put("history", training.comparison())
                 .put("live", liveComparison.view()).put("influence", preference.weight).put("method", preference.method.name()))
             .put("quality", training.qualityView().put("live", liveQuality.view()))
-            .put("training", training.view());
+            .put("training", training.view()).put("returnModel", training.returns.view(horizon).put("live", returnQuality.view()));
     }
 
     JSONObject write(JSONObject data) throws JSONException {
@@ -102,7 +107,7 @@ final class HorizonState {
         for (Forecast forecast : forecasts) history.put(forecast.json());
         return data.put("forecasts", history).put("training", training.json())
             .put("adaptiveLive", liveComparison.json())
-            .put("liveQuality", liveQuality.json())
+            .put("liveQuality", liveQuality.json()).put("returnQuality", returnQuality.json())
             .put("model", model == null ? null : model.json());
     }
 
@@ -112,8 +117,45 @@ final class HorizonState {
         training.read(data.optJSONObject("training"));
         liveComparison.read(data.optJSONObject("adaptiveLive"));
         liveQuality.read(data.optJSONObject("liveQuality"));
+        returnQuality.read(data.optJSONObject("returnQuality"));
         JSONObject savedModel = data.optJSONObject("model");
         if (savedModel != null) model = LearningModel.read(savedModel);
         if (model == null && !forecasts.isEmpty()) throw new JSONException("Missing model for forecast horizon");
+    }
+
+    private static final class ForwardReturns {
+        private int count, covered;
+        private long through;
+        private double error, baseline;
+
+        void add(Forecast forecast, double actual) {
+            if (forecast.netReturn == null || forecast.reference < through) return;
+            error += Math.abs(forecast.netReturn.close - actual) / forecast.price;
+            baseline += Math.abs(forecast.price - actual) / forecast.price;
+            if (forecast.netReturn.low <= actual && actual <= forecast.netReturn.high) covered++;
+            through = forecast.target;
+            count++;
+        }
+
+        JSONObject view() throws JSONException {
+            return new JSONObject().put("windows", count)
+                .put("mae", count == 0 ? JSONObject.NULL : error / count)
+                .put("flatMae", count == 0 ? JSONObject.NULL : baseline / count)
+                .put("coverage", count == 0 ? JSONObject.NULL : (double) covered / count);
+        }
+
+        JSONObject json() throws JSONException {
+            return new JSONObject().put("count", count).put("covered", covered).put("through", through)
+                .put("error", error).put("baseline", baseline);
+        }
+
+        void read(JSONObject data) {
+            if (data == null) return;
+            count = data.optInt("count");
+            covered = data.optInt("covered");
+            through = data.optLong("through");
+            error = data.optDouble("error", 0);
+            baseline = data.optDouble("baseline", 0);
+        }
     }
 }

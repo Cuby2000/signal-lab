@@ -22,6 +22,7 @@ final class HistoricalTraining {
     private double shadowCandidateError, shadowChampionError;
     private double shadowDifferenceSquares;
     private JSONObject audit;
+    ReturnTraining returns = new ReturnTraining();
     private static final int PROMOTION_CHECKS = 36;
     private static final double PROMOTION_MARGIN = 0.002;
     private NewsScore previousNews = new NewsScore();
@@ -49,6 +50,14 @@ final class HistoricalTraining {
         if (bars.size() <= LearningModel.WARMUP + horizon.bars) return false;
         return walk == null || rebuild || (audit == null && ForecastAudit.enough(bars.size(), horizon)) || olderCoverage(bars, horizon)
             || walk.checkedAt < bars.get(bars.size() - 1).at;
+    }
+
+    boolean returnsNeeded(List<Bar> bars, List<Bar> minute, Horizon horizon) {
+        return returns.needed(bars, minute, horizon, archiveRevision);
+    }
+
+    int replayReturns(Market market, Horizon horizon, ReplaySeries series, List<Bar> minute, TrainingProgress batch) {
+        return returns.update(market, horizon, series, minute, archiveRevision, batch);
     }
 
     private boolean olderCoverage(List<Bar> bars, Horizon horizon) {
@@ -208,7 +217,7 @@ final class HistoricalTraining {
     JSONObject qualityView() throws JSONException {
         ForecastQuality history = quality();
         return new JSONObject().put("historical", history == null ? new ForecastQuality().view() : history.view())
-            .put("audit", audit == null ? JSONObject.NULL : audit);
+            .put("audit", audit == null ? JSONObject.NULL : audit).put("returns", returns.json());
     }
 
     ForecastComparison.Preference preference(ForecastComparison live) {
@@ -244,7 +253,7 @@ final class HistoricalTraining {
             .put("previousNews", previousNews.json())
             .put("shadowChecks", shadowChecks).put("shadowCandidateError", shadowCandidateError)
             .put("shadowChampionError", shadowChampionError).put("shadowDifferenceSquares", shadowDifferenceSquares)
-            .put("audit", audit == null ? JSONObject.NULL : audit);
+            .put("audit", audit == null ? JSONObject.NULL : audit).put("returns", returns.json());
         if (walk != null) data.put("walkForward", walk.json());
         if (published != null) {
             if (walk == published) data.put("publishedCurrent", true);
@@ -266,6 +275,7 @@ final class HistoricalTraining {
         shadowChampionError = data.optDouble("shadowChampionError", 0);
         shadowDifferenceSquares = data.optDouble("shadowDifferenceSquares", shadowChecks * 0.02);
         audit = data.optJSONObject("audit");
+        returns = ReturnTraining.read(data.optJSONObject("returns"));
         archiveRevision = data.optInt("archiveRevision");
         JSONObject previousWalk = data.optJSONObject("walkForward");
         walk = WalkForward.read(previousWalk);

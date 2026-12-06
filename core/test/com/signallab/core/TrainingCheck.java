@@ -33,6 +33,7 @@ public final class TrainingCheck {
         signalCalibrationUsesLaterOutcomes();
         crossMarketInputIsLagged();
         paperTradingUsesFutureObservedFills();
+        provesTradeCostsAndFrozenBook();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -355,26 +356,103 @@ public final class TrainingCheck {
         live.put(Market.BTC, btc);
         Forecast setup = new Forecast(new Bar(start, 100, 101, 99, 100, 1), issued, target,
             new double[LearningModel.FEATURE_COUNT], 0, new LearningModel(), Horizon.ONE_HOUR);
-        JSONObject frozen = setup.json().put("probability", 0.68).put("gate", 0.56).put("signal", "up").put("estimate", 108);
+        JSONObject frozen = setup.json().put("probability", 0.68).put("gate", 0.56).put("signal", "up").put("estimate", 108)
+            .put("paperReturn", new ReturnModel.Estimate(108, 106, 110).json());
         btc.horizons.get(Horizon.ONE_HOUR).forecasts.add(Forecast.read(frozen));
         PaperPortfolio paper = new PaperPortfolio(start);
         btc.quote = MarketFeeds.quote(100, null, issued, true, true, "", "Coinbase Exchange");
-        paper.advance(live, issued + 500);
+        paper.advance(live, issued + 500, (market, horizon, version) -> true);
         assert paper.view().getInt("orders") == 0;
         btc.quote = MarketFeeds.quote(101, null, issued + 1_000, true, true, "", "Coinbase Exchange");
-        paper.advance(live, issued + 1_500);
+        paper.advance(live, issued + 1_500, (market, horizon, version) -> true);
+        assert paper.view().getInt("orders") == 0;
+        long entry = start + 2 * Market.MINUTE;
+        btc.quote = MarketFeeds.quote(101, null, entry, true, true, "", "Coinbase Exchange");
+        PaperPortfolio notApproved = new PaperPortfolio(start);
+        notApproved.advance(live, entry + 500, (market, horizon, version) -> false);
+        assert notApproved.view().getInt("orders") == 0;
+        paper.advance(live, entry + 500, (market, horizon, version) -> true);
         assert paper.view().getInt("orders") == 1;
         JSONObject position = paper.view().getJSONArray("open").getJSONObject(0);
         assert position.getLong("at") > issued && position.getDouble("entry") > 101;
         paper = PaperPortfolio.read(paper.json());
-        paper.setEnabled(false, issued + 2_000);
+        paper.setEnabled(false, entry + 1_000);
         btc.bars.add(new Bar(target, 105, 113, 104, 110, 100));
-        paper.advance(live, target + 2_000);
-        paper.advance(live, target + 4_000);
+        paper.advance(live, target + 2_000, (market, horizon, version) -> false);
+        paper.advance(live, target + 4_000, (market, horizon, version) -> false);
         JSONObject closed = paper.view();
         assert closed.getInt("orders") == 1 && closed.getInt("trades") == 1;
         assert closed.getDouble("equity") > 100 && closed.getDouble("paid") > 0;
         assert closed.getJSONArray("recent").getJSONObject(0).getLong("closed") == target;
+        double predictedPayoff = TradeCosts.net(Market.BTC, 1, 101, TradeCosts.spread(Market.BTC), 110, TradeCosts.spread(Market.BTC));
+        double stake = position.getDouble("collateral") + position.getDouble("entryFee");
+        assert Math.abs(closed.getDouble("equity") - PaperPortfolio.START - predictedPayoff * stake) < 1e-9;
+    }
+
+    private static void provesTradeCostsAndFrozenBook() throws Exception {
+        double[] inputs = new double[LearningModel.FEATURE_COUNT];
+        inputs[0] = 1;
+        ReturnModel model = new ReturnModel();
+        for (int i = 0; i < 240; i++) model.learn(Market.SPY, inputs, 100, i % 2 == 0 ? 99 : 101, 104);
+        ReturnModel.Estimate estimate = model.estimate(Market.SPY, 100, inputs);
+        assert Math.abs(estimate.close - 104) < 0.3;
+        assert estimate.low <= estimate.close && estimate.close <= estimate.high;
+        assert estimate.side(Market.SPY, 100, TradeCosts.spread(Market.SPY)) == 1;
+        assert estimate.side(Market.SPY, 111, TradeCosts.spread(Market.SPY)) == -1;
+
+        List<Bar> bars = new ArrayList<>();
+        long day = 1_640_995_200_000L;
+        double price = 150;
+        for (int i = 0; i < 520; i++) {
+            day = Sessions.nextClose(day);
+            double close = price * (0.99 + 0.0005 * Math.sin(i * 0.13));
+            bars.add(new Bar(day, price, price * 1.002, close * 0.998, close, 5000));
+            price = close;
+        }
+        Horizon horizon = Horizon.NEXT_SESSION;
+        InstrumentState spy = new InstrumentState(Market.SPY);
+        spy.bars.addAll(bars);
+        ReturnTraining training = spy.horizons.get(horizon).training.returns;
+        training.update(Market.SPY, horizon, new ReplaySeries(0, bars, new NewsTimeline()), Collections.emptyList(), 0, monitor(horizon));
+        assert training.qualified();
+        ReturnTraining.Result verification = training.verification();
+        assert verification.windows >= 20 && verification.error < verification.flatError;
+        assert training.heldOutTrades().stream().allMatch(trade -> trade.issued >= verification.start &&
+            trade.entryAt > trade.issued && trade.target > trade.entryAt && trade.target <= verification.end);
+        assert training.paper(Market.SPY, 100, inputs, verification.end) == null;
+        EnumMap<Market, InstrumentState> instruments = new EnumMap<>(Market.class);
+        instruments.put(Market.SPY, spy);
+        PaperAudit audit = PaperAudit.run(instruments);
+        assert audit.passed();
+        assert audit.allows(Market.SPY, horizon, verification.end);
+        assert !audit.allows(Market.SPY, horizon, verification.end + 1);
+        assert !audit.allows(Market.BTC, horizon, verification.end);
+        assert audit.view().getInt("trades") >= 16;
+        assert audit.view().getDouble("equity") > PaperPortfolio.START;
+
+        ReturnTraining restored = ReturnTraining.read(training.json());
+        double expected = training.paper(Market.SPY, 100, inputs, verification.end + 1).close;
+        assert restored.paper(Market.SPY, 100, inputs, verification.end + 1).close == expected;
+        for (int i = 0; i < 22; i++) {
+            day = Sessions.nextClose(day);
+            double close = price * 1.03;
+            bars.add(new Bar(day, price, close * 1.002, price * 0.998, close, 5000));
+            price = close;
+        }
+        restored.update(Market.SPY, horizon, new ReplaySeries(0, bars, new NewsTimeline()), Collections.emptyList(), 0, monitor(horizon));
+        assert restored.verification().json().toString().equals(verification.json().toString());
+        assert restored.paper(Market.SPY, 100, inputs, day).close == expected;
+        assert restored.forecast(Market.SPY, 100, inputs).close > expected;
+        for (int i = 0; i < 68; i++) {
+            day = Sessions.nextClose(day);
+            double close = price * 1.03;
+            bars.add(new Bar(day, price, close * 1.002, price * 0.998, close, 5000));
+            price = close;
+        }
+        restored.update(Market.SPY, horizon, new ReplaySeries(0, bars, new NewsTimeline()), Collections.emptyList(), 0, monitor(horizon));
+        assert restored.verification().start > verification.end;
+        assert restored.verification().end == day;
+        assert !ReturnTraining.supports(Horizon.ONE_MINUTE);
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

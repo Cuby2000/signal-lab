@@ -202,6 +202,7 @@ final class InstrumentState {
         else archive = updated;
         for (HorizonState horizon : horizons.values()) {
             if (!horizon.horizon.daily && horizon.horizon.minute == minute) horizon.training.archiveChanged();
+            if (minute && horizon.horizon == Horizon.ONE_HOUR) horizon.training.returns.hourlyMinutesChanged();
         }
         return true;
     }
@@ -254,7 +255,7 @@ final class InstrumentState {
             double[] inputs = priceInputs.clone();
             inputs[LearningModel.NEWS] = signal.value;
             inputs[LearningModel.EVENT] = signal.event;
-            state.issue(bars, now, inputs, signal.count);
+            state.issue(market, bars, now, inputs, signal.count);
         }
     }
 
@@ -272,7 +273,7 @@ final class InstrumentState {
         for (HorizonState state : horizons.values()) {
             if (minute ? !state.horizon.minute : !state.horizon.daily) continue;
             NewsTimeline.Signal signal = timeline.knownAt(state.horizon, now);
-            state.issue(series.bars, now, series.inputs(series.bars.size() - 1, signal), signal.count);
+            state.issue(market, series.bars, now, series.inputs(series.bars.size() - 1, signal), signal.count);
         }
     }
 

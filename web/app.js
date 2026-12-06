@@ -284,10 +284,10 @@ function renderChart(asset) {
   const minuteFresh = mode === "live" && connected && !asset.minuteUnavailable && lastMinute && Date.now() - lastMinute[0] < 120_000;
   const minuteLabel = state.minuteRefreshing ? "Checking minute candles…" : asset.minuteUnavailable ?
     "Minute feed unavailable · Saved candles" : lastMinute ? `Latest minute close ${clock.format(lastMinute[0])}` : "Waiting for minute candles";
-  const forecast = currentForecast(asset);
+  const forecast = chartForecast(asset);
   const overlay = forecast ? ` ${forecastLabel(forecast)} at ${timestamp.format(forecast.target)}.` : "";
   const metrics = forecast ? `<div class="chart-forecast-metrics">
-    <div><small>${Number.isFinite(forecast.estimate) ? "Estimated close" : "Reference close"}</small><strong>${money(forecast.estimate ?? forecast.price)}</strong>${estimatedMove(forecast)}</div>
+    <div><small>${forecast.directEstimate ? "Learned close estimate" : Number.isFinite(forecast.estimate) ? "Estimated close" : "Reference close"}</small><strong>${money(forecast.estimate ?? forecast.price)}</strong>${estimatedMove(forecast)}</div>
     <div><small>Direction</small><strong>${forecastLabel(forecast)}</strong>${neutralForecast(forecast) ? `<span>${percent(forecast.probability)} model odds of up</span>` : ""}</div>
     <div><small>Target close</small><strong>${timestamp.format(forecast.target)}</strong><span data-countdown="${forecast.target}">${forecastRemaining(forecast.target)}</span></div>
   </div>` : '<p class="chart-forecast-metrics chart-forecast-empty">Waiting for an active forecast at this horizon.</p>';
@@ -304,7 +304,7 @@ function renderChart(asset) {
         ${escapeText(item.label)}${available && !neutralForecast(item.forecast) ? `<small>${confidence(item.forecast)}</small>` : ""}</button>`;
     }).join("")}</div></div>
     ${metrics}
-    ${Number.isFinite(forecast?.lower) && Number.isFinite(forecast?.upper) ? `<p class="chart-interval">${icon("insights")}<strong>80% estimated range</strong><span>${money(forecast.lower)}–${money(forecast.upper)}</span></p>` : ""}
+    ${Number.isFinite(forecast?.lower) && Number.isFinite(forecast?.upper) ? `<p class="chart-interval">${icon("insights")}<strong>${forecast.directEstimate ? "Learned 80% range" : "80% estimated range"}</strong><span>${money(forecast.lower)}–${money(forecast.upper)}</span></p>` : ""}
     ${mode === "live" && asset.fresh && asset.kind === "crypto" && Number.isFinite(asset.quote?.spreadBps) ? `<p class="section-note">Coinbase spread ${asset.quote.spreadBps.toFixed(1)} bps${Number.isFinite(asset.quote.crossVenueBps) && Date.now() - asset.quote.secondaryCaptured <= 120_000 ? ` · Kraken divergence ${asset.quote.crossVenueBps.toFixed(1)} bps${Number.isFinite(asset.quote.bookImbalance) ? ` · Kraken best-level imbalance ${Math.round(100 * asset.quote.bookImbalance)}%` : ""}` : " · Secondary check unavailable"}</p>` : ""}
     <div class="chart-frame"><canvas id="main-chart" tabindex="0" role="img" aria-label="${escapeText(asset.name)} price during ${pointLabel}.${escapeText(overlay)} Use arrow keys to inspect prices and the forecast."></canvas><div class="chart-tip" id="chart-tip" hidden></div></div>
     ${forecast ? '<div class="chart-key"><span><i></i>Observed price</span><span><i></i>Forecast window</span></div>' : ""}
@@ -442,6 +442,19 @@ function currentForecast(asset) {
   return forecast?.status === "pending" && forecast.target > Date.now() ? forecast : null;
 }
 
+function chartForecast(asset) {
+  const forecast = currentForecast(asset);
+  const model = horizonView(asset).returnModel;
+  const test = model?.verification;
+  const live = model?.live;
+  if (!forecast?.netReturn || !test) return forecast;
+  if (test.mae >= test.flatMae || live?.windows >= 24 && live.mae >= live.flatMae) {
+    return { ...forecast, estimate: null, lower: null, upper: null };
+  }
+  const learned = forecast.netReturn;
+  return { ...forecast, estimate: learned.close, lower: learned.low, upper: learned.high, directEstimate: true };
+}
+
 function rankMarkets(left, right) {
   if (marketOrder === "random") return randomOrder.indexOf(left.symbol) - randomOrder.indexOf(right.symbol);
   if (marketOrder === "name") return left.name.localeCompare(right.name);
@@ -500,7 +513,8 @@ function renderPaper() {
   const gain = p.equity - p.start;
   const increase = gain >= 0;
   const signed = (value) => `${value < 0 ? "−" : "+"}${money(Math.abs(value))}`;
-  const conviction = (item) => `${percent(Math.max(item.probability, 1 - item.probability))} ${item.side > 0 ? "up" : "down"}`;
+  const conviction = (item) => Number.isFinite(item.edge) ? `${(100 * item.edge).toFixed(2)}% estimated net edge at entry` :
+    `${percent(item.side > 0 ? item.probability : 1 - item.probability)} directional probability`;
   const line = p.demo ? "Sample workspace" : p.readable === false ? "Saved account unavailable" :
     !p.enabled ? "New positions paused" : !connected || unreachable ? "Offline · Saved balances" : "Waiting for qualified forecasts";
   const positionRows = p.open.map(item => `<div class="paper-row">
@@ -512,7 +526,7 @@ function renderPaper() {
   return `<section class="panel paper-equity">
     <div class="paper-hero"><div><p>Virtual account value</p><h2>${money(p.equity)}</h2>
       <span class="paper-return">${increase ? "+" : "−"}${Math.abs(100 * gain / p.start).toFixed(2)}% · ${signed(gain)} since start</span></div>
-      <div class="paper-status"><span>${escapeText(p.enabled && !p.demo && p.readable !== false && connected ? (p.saving ? "Saving account" : "Auto trading on") : line)}</span>
+      <div class="paper-status"><span>${escapeText(p.enabled && !p.demo && p.readable !== false && connected ? (p.saving ? "Saving account" : p.audit?.passed ? "Auto trading on" : "Awaiting verified strategy") : line)}</span>
         ${p.demo ? '<button class="primary-button" type="button" data-action="mode" data-mode="live">Use live prices</button>' :
           `<button class="primary-button" type="button" data-action="paper-toggle"${p.readable === false ? " disabled" : ""}>${p.enabled ? "Pause entries" : "Resume entries"}</button>`}</div></div>
     <div class="paper-chart-card"><div class="toolbar"><div><h3>Equity over time</h3><p id="paper-chart-detail">${p.lastCheck ? `Last checked ${relative(p.lastCheck).toLowerCase()}` : "The account starts with $100."}</p></div>
@@ -534,10 +548,29 @@ function renderPaper() {
         ${tradeRows || '<p class="paper-empty">Completed trades will appear here with their fills, fees, and net result.</p>'}</section>
     </div>
     <section class="panel large-panel paper-rules"><div class="toolbar"><h2>What the simulator checked</h2></div>
-      <div class="paper-checks"><span><b>${p.neutral}</b> no clear call</span><span><b>${p.cost}</b> below costs</span>
+      <div class="paper-checks"><span><b>${p.unqualified || 0}</b> awaiting validation</span><span><b>${p.neutral}</b> unusual activity</span><span><b>${p.cost}</b> insufficient net edge</span>
         <span><b>${p.expired}</b> expired before a fill</span><span><b>${p.orders}</b> positions opened</span></div>
       <details><summary>Fills and trading costs</summary><p>Entries use a fresh observed price after the forecast was issued. Positions close at the target candle or the next observed price if that close is missing. Each position uses at most 18% of equity and one position per market. Shorts are fully collateralized. Fees per side are 0.10% for crypto and 0.01% for stocks. Quotes use the observed or assumed spread plus modeled slippage.</p></details>
-    </section>`;
+    </section>${renderPaperAudit(p.audit)}`;
+}
+
+function renderPaperAudit(audit) {
+  if (!audit?.validated) return `<section class="panel large-panel"><h2>Historical strategy test</h2>
+    <p class="batch-note">Waiting for enough saved candles to test the strategy on a later block of data.</p></section>`;
+  const dates = audit.end > audit.start ? `${timestamp.format(audit.start)} – ${timestamp.format(audit.end)}` :
+    "The qualifying horizons have no shared test period";
+  const value = amount => Number.isFinite(amount) ? money(amount) : "—";
+  return `<section class="panel large-panel"><div class="toolbar"><div><h2>Historical strategy test</h2>
+    <p class="batch-note">${dates} · ${audit.passed ? "Strategy cleared the entry gate" : "Paper entries stay blocked"}</p></div></div>
+    <div class="validation-cards">
+      <div><small>Simulated ending balance</small><strong>${money(audit.equity)}</strong><span>${audit.trades} closed · ${audit.candidates} eligible entry signals</span></div>
+      <div><small>Starting cash</small><strong>${money(audit.cash)}</strong><span>${percent(audit.drawdown)} max drawdown at recorded marks</span></div>
+      <div><small>Buy-and-hold after costs</small><strong>${value(audit.stockBenchmark)} SPY</strong><span>${value(audit.cryptoBenchmark)} Bitcoin</span></div>
+      <div><small>Qualified horizons</small><strong>${audit.qualified} of ${audit.validated}</strong><span>Selected before the later test</span></div>
+    </div>
+    <p class="batch-note">${audit.qualified ? "The strategy needs at least 16 completed trades and must beat cash and each benchmark for the markets it trades." :
+      "The benchmark balances cover the longest available later test. No horizon qualified for that strategy replay."} Historical fills use archived candle prices and modeled costs.</p>
+  </section>`;
 }
 
 function renderPaperChart() {
@@ -698,6 +731,27 @@ function renderValidation() {
     </div>
     <p class="batch-note">${test?.cutoff ? `Frozen model cutoff ${timestamp.format(test.cutoff)} · Test through ${timestamp.format(test.end)}` :
       "A frozen test runs once this horizon has enough historical candles."}</p>
+  </section>${renderReturnValidation(horizon)}`;
+}
+
+function renderReturnValidation(horizon) {
+  const model = horizon.returnModel;
+  if (!model) return "";
+  const test = model.verification, qualifier = model.qualification, live = model.live;
+  const ratio = value => Number.isFinite(value) ? `${(100 * value).toFixed(3)}%` : "—";
+  const balance = x => Number.isFinite(x) ? money(x) : "—";
+  const latest = horizon.forecast?.netReturn;
+  const summary = model.supported === false ? "One-minute candles cannot verify a fill within a one-minute forecast. Automatic entries require finer data." :
+    !test ? "Waiting for enough fillable windows for both dated tests." :
+    `${model.qualified ? "Qualified in the earlier test" : "Did not qualify in the earlier test"} · Later test ${timestamp.format(test.start)} – ${timestamp.format(test.end)}`;
+  return `<section class="panel large-panel validation-panel"><div class="toolbar"><div><h2>Return and price estimates</h2><p>${summary}</p></div></div>
+    <div class="validation-cards">
+      <div><small>Trade returns used to learn</small><strong>${(model.labels || 0).toLocaleString()}</strong><span>${latest ? `Latest model close ${money(latest.close)} · ${money(latest.low)}–${money(latest.high)}` : "Waiting for a learned price estimate"}</span></div>
+      <div><small>Later test return error</small><strong>${ratio(test?.mae)}</strong><span>${ratio(test?.flatMae)} flat baseline · ${test?.windows || 0} scored</span></div>
+      <div><small>Earlier qualification</small><strong>${balance(qualifier?.equity)}</strong><span>${qualifier?.trades || 0} trades · ${balance(qualifier?.benchmark)} buy-and-hold</span></div>
+      <div><small>Live mean price error</small><strong>${ratio(live?.mae)}</strong><span>${ratio(live?.flatMae)} no-change baseline · ${live?.windows || 0} scored</span></div>
+    </div>
+    ${test ? `<p class="batch-note">Later test range coverage ${percent(test.coverage)} · Positions opened in ${test.trades} of ${test.windows} scored windows. The trading model used only data before either test.</p>` : ""}
   </section>`;
 }
 
@@ -766,7 +820,8 @@ function renderTraining(assets) {
       <div class="batch-head"><div><h3>Live training</h3><p id="batch-stage" role="status">Waiting for a batch</p></div><strong id="batch-count">—</strong></div>
       <progress id="batch-progress" value="0" max="1" aria-label="Batch progress"></progress>
       <div class="training-live-counts">
-        <div><strong id="batch-trained">0</strong><span>Charts used to learn</span></div>
+        <div><strong id="batch-trained">0</strong><span>Direction training windows</span></div>
+        <div><strong id="batch-returns">0</strong><span>Trade returns learned</span></div>
         <div><strong id="batch-scored">0</strong><span>Blind trials scored</span></div>
         <div><strong id="batch-skipped">0</strong><span>Trial starts skipped</span></div>
       </div>
@@ -1075,7 +1130,7 @@ function prepareCharts(asset) {
   const canvas = byId("main-chart");
   const tip = byId("chart-tip");
   const frame = canvas.parentElement;
-  const forecast = currentForecast(asset);
+  const forecast = chartForecast(asset);
   const data = visiblePoints(asset, forecast);
   let active = -1;
   let drawn = [];
@@ -1307,12 +1362,15 @@ function renderTrainingProgress() {
     idle: "Waiting for a batch", preparing: "Preparing saved data",
     replaying: focus ? `Training ${focus}` : "Preparing saved data",
     auditing: focus ? `Testing a frozen model for ${focus}` : "Testing a frozen model",
+    returns: focus ? `Learning after-cost returns for ${focus}` : "Learning after-cost returns",
+    paperAudit: "Testing the full paper portfolio",
     saving: "Saving updated models", complete: "Batch saved", empty: "No new complete windows",
     failed: "The batch could not be saved", superseded: "Saved data changed during this batch"
   };
   byId("batch-stage").textContent = labels[phase] || labels.idle;
   byId("batch-count").textContent = progress?.total ? `${progress.completed} of ${progress.total} horizons` : "—";
   byId("batch-trained").textContent = (progress?.trained || 0).toLocaleString();
+  byId("batch-returns").textContent = (progress?.returnLabels || 0).toLocaleString();
   byId("batch-scored").textContent = (progress?.scored || 0).toLocaleString();
   byId("batch-skipped").textContent = (progress?.skipped || 0).toLocaleString();
   byId("batch-timing").textContent = progress?.total ?
@@ -1344,7 +1402,7 @@ function renderTrainingProgress() {
 }
 
 function trainingIsActive(progress) {
-  return ["preparing", "replaying", "auditing", "saving"].includes(progress?.phase);
+  return ["preparing", "replaying", "auditing", "returns", "paperAudit", "saving"].includes(progress?.phase);
 }
 
 function renderTrial(trial) {

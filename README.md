@@ -50,6 +50,14 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - **Model → Live training** lets you follow the latest trial or inspect a completed one. The trial shows specialist votes and weights, the observed result, and the probability after the model learned from that example. Optional **Forecast notifications** appear for qualified signals of 60% confidence or higher, at most once per hour.
 - Updates to the regular Android package retain saved data. The separately installed **1.8 Preview** uses another package ID. Transfer its learning through **Settings → Learning backup** before restoring it in 1.9.
 
+## Signal Lab 2.0
+
+- A separate return model learns the size of a move from completed, fillable chart windows. Trade labels use the first eligible archived price after issuance and the target close. Commissions, spread, and modeled slippage affect both the training labels and the paper account. The model uses price, volume, earlier cross-market data, and headlines available at the reference time.
+- **Model → Validation** reports mean absolute return error against a flat-price baseline, observed range coverage, and separate live price errors. The main chart uses the learned price estimate when it has held up against the baseline. The current model learns from newly settled windows. When two fresh evaluation blocks accumulate, qualification and verification can run again with no reuse of the last test period.
+- Automatic paper entries require an earlier qualification block and a separate later portfolio test. The portfolio test applies position limits and costs to orders that qualified before that period. New entries require at least 16 completed paper test trades and a balance above cash and the applicable SPY or BTC buy-and-hold benchmark. A frozen model supplies the paper orders. The **Paper** tab shows the dates, balances, order counts, and drawdown for the historical test.
+- The one-minute directional forecast is available. Minute candles cannot verify an entry between the issue and close of a one-minute trade. That horizon requires finer data before the simulator can qualify it. Long periods or sparse feeds may need more saved history.
+- Existing forecasts, training archives and paper balances survive an update signed with the same key. The learning backup also includes the fitted return model and its test results. [Rolling-origin evaluation](https://otexts.com/fpp3/tscv.html)
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.

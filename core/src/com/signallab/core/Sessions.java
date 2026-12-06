@@ -30,6 +30,10 @@ final class Sessions {
         return close(day);
     }
 
+    static long open(LocalDate day) {
+        return day.atTime(9, 30).atZone(NEW_YORK).toInstant().toEpochMilli();
+    }
+
     static long close(LocalDate day) {
         LocalDate thanksgiving = weekday(day.getYear(), 11, DayOfWeek.THURSDAY, 4);
         boolean early = day.equals(thanksgiving.plusDays(1))
