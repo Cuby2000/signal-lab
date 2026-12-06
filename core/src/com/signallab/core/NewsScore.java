@@ -16,7 +16,8 @@ final class NewsScore {
     }
 
     double influence(Horizon horizon) {
-        double independent = (double) total / horizon.bars;
+        // Callers now score only disjoint forecast windows.
+        double independent = total;
         if (independent < 8) return 0;
         double improvement = (priceError - newsError) / total;
         return Math.min(0.75, Math.max(0, (improvement - 0.001) / 0.025) * independent / (independent + 12));
