@@ -92,8 +92,9 @@ final class Forecast {
     static Forecast read(JSONObject data) throws JSONException {
         double[] features = LearningModel.vector(data.getJSONArray("features"));
         double[] drivers = LearningModel.vector(data.getJSONArray("drivers"));
-        if ((drivers.length != LearningModel.SIGNALS.length && drivers.length != LearningModel.SIGNALS.length - 1) ||
-            (features.length != LearningModel.EVENT && features.length != LearningModel.EVENT + 1 && features.length != LearningModel.FEATURE_COUNT)) {
+        if (!((features.length == LearningModel.EVENT && drivers.length == LearningModel.SIGNALS.length - 1) ||
+            ((features.length == LearningModel.EVENT + 1 || features.length == LearningModel.FEATURE_COUNT)
+                && drivers.length == LearningModel.SIGNALS.length))) {
             throw new JSONException("Unsupported forecast dimensions");
         }
         if (features.length == LearningModel.EVENT) {
