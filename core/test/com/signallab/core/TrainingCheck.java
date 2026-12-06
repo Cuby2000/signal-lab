@@ -19,6 +19,9 @@ public final class TrainingCheck {
         guessesAreFrozenBeforeReveal();
         batchCheckpointsResumeChronologically();
         comparisonsIgnoreOverlappingOutcomes();
+        modelPromotionRequiresStableEvidence();
+        calibrationDoesNotCountOverlappingForecasts();
+        futureCandlesCannotIssueForecasts();
         previousTrainingIsReadable();
         minutesUseTheirOwnCloses();
         chartCountUsesOnlyActualLessons();
@@ -105,6 +108,74 @@ public final class TrainingCheck {
         }
         assert neutral.preference(24, 0.6).method == ForecastComparison.Method.NEUTRAL;
         assert neutral.preference(24, 0.6).weight > 0;
+    }
+
+    private static void modelPromotionRequiresStableEvidence() throws Exception {
+        ForecastComparison score = new ForecastComparison();
+        for (int i = 0; i < 100; i++) {
+            score.add(i + 1, i + 2, 0.8, 0.4, 0.5, true);
+        }
+        assert score.preference(36, 0.6).method == ForecastComparison.Method.ADAPTIVE;
+        assert score.preference(36, 0.6).weight > 0;
+        ForecastComparison restored = new ForecastComparison();
+        restored.read(score.json());
+        assert restored.preference(36, 0.6).weight == score.preference(36, 0.6).weight;
+        JSONObject old = score.json();
+        old.remove("paired");
+        ForecastComparison legacy = new ForecastComparison();
+        legacy.read(old);
+        assert legacy.total == 100 && legacy.evidenceChecks() == 0;
+        assert legacy.preference(36, 0.6).weight == 0;
+
+        // Reject bad probabilities and backwards intervals without advancing the cutoff.
+        int previous = restored.total;
+        restored.add(101, 102, Double.NaN, 0.4, 0.5, true);
+        restored.add(102, 101, 0.8, 0.4, 0.5, true);
+        assert restored.total == previous;
+        // A change of regime should remove the advantage of the former winner.
+        for (int i = 101; i < 360; i++) {
+            restored.add(i + 1, i + 2, 0.2, 0.8, 0.3, true);
+        }
+        assert restored.preference(36, 0.6).method == ForecastComparison.Method.ORIGINAL;
+
+        ForecastComparison noise = new ForecastComparison();
+        for (int i = 1; i <= 60; i++) {
+            boolean up = i % 2 == 0;
+            noise.add(i, i + 1, 0.51, 0.5, 0.5, up);
+        }
+        assert noise.preference(36, 0.6).weight == 0;
+    }
+
+    private static void calibrationDoesNotCountOverlappingForecasts() throws Exception {
+        LearningModel model = new LearningModel();
+        Horizon horizon = Horizon.FOUR_HOURS;
+        List<Bar> bars = candles(100);
+        for (int i = 30; i < 40; i++) {
+            Bar bar = bars.get(i);
+            Forecast forecast = new Forecast(bar, bar.at, horizon.target(bar.at),
+                LearningModel.inputs(bars, i, 0), 0, model, horizon);
+            forecast.settle(bar.close * 1.01, model, horizon);
+        }
+        assert model.resolved.total == 10;
+        assert model.independentLive.total == 3;
+        LearningModel restored = LearningModel.read(model.json());
+        assert restored.independentLive.total == 3;
+        assert restored.calibrationThrough == model.calibrationThrough;
+        JSONObject legacy = model.json();
+        legacy.remove("independentLive");
+        LearningModel migrated = LearningModel.read(legacy);
+        assert migrated.resolved.total == 10 && migrated.independentLive.total == 0;
+        assert migrated.recentWeight == 0;
+    }
+
+    private static void futureCandlesCannotIssueForecasts() {
+        List<Bar> bars = candles(100);
+        HorizonState state = new HorizonState(Horizon.FOUR_HOURS);
+        state.model = new LearningModel();
+        state.model.baselineSamples = 20;
+        Bar latest = bars.get(bars.size() - 1);
+        state.issue(bars, latest.at - 1, LearningModel.inputs(bars, bars.size() - 1, 0), 0);
+        assert state.forecasts.isEmpty();
     }
 
     private static void previousTrainingIsReadable() throws Exception {
