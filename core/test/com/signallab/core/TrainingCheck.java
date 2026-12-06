@@ -17,6 +17,9 @@ import org.json.JSONObject;
 public final class TrainingCheck {
     public static void main(String[] args) throws Exception {
         guessesAreFrozenBeforeReveal();
+        regimeAndFeatureCompatibility();
+        rebuiltCandidateRequiresNewEvidence();
+        secondaryQuoteValidation();
         batchCheckpointsResumeChronologically();
         comparisonsIgnoreOverlappingOutcomes();
         previousTrainingIsReadable();
@@ -27,6 +30,60 @@ public final class TrainingCheck {
         interruptedMarketSaveKeepsEarlierCheckpoints();
         backupsRoundTripAcrossFormats();
         System.out.println("Signal Lab training checks passed");
+    }
+
+    private static void regimeAndFeatureCompatibility() throws Exception {
+        double[] rising = {1, 0.4, 0.8, 0.7, 0.2, 0.3, 0, 0, 0.6, 0.5};
+        double[] falling = {1, -0.4, -0.8, -0.7, 0.2, 0.3, 0, 0, -0.6, 0.5};
+        assert AdaptiveModel.regime(rising) != AdaptiveModel.regime(falling);
+        assert AdaptiveModel.regimeLabel(rising).equals("Bullish / high volatility");
+        assert AdaptiveModel.regimeLabel(falling).equals("Bearish / low volatility");
+        AdaptiveModel adaptive = new AdaptiveModel();
+        for (int i = 0; i < 50; i++) {
+            adaptive.score(adaptive.guess(rising), true);
+            adaptive.learn(rising, true, 1);
+        }
+        AdaptiveModel restored = new AdaptiveModel();
+        restored.read(adaptive.json());
+        assert restored.guess(rising).probability == adaptive.guess(rising).probability;
+        JSONObject old = adaptive.json();
+        old.remove("regimeLosses");
+        old.remove("regimeCounts");
+        for (String key : new String[]{"slow", "fast"}) {
+            old.getJSONObject(key).getJSONArray("weights").remove(11);
+            old.getJSONObject(key).getJSONArray("weights").remove(10);
+            old.getJSONObject(key).getJSONArray("squares").remove(11);
+            old.getJSONObject(key).getJSONArray("squares").remove(10);
+        }
+        restored = new AdaptiveModel();
+        restored.read(old);
+        assert Double.isFinite(restored.guess(rising).probability);
+    }
+
+    private static void rebuiltCandidateRequiresNewEvidence() throws Exception {
+        List<Bar> bars = candles(500);
+        Horizon horizon = Horizon.FOUR_HOURS;
+        long end = bars.get(bars.size() - 1).at;
+        HistoricalTraining training = complete(bars, horizon, new HistoricalTraining(), end);
+        String champion = training.model().json().toString();
+        training.restart();
+        training = complete(bars, horizon, training, end);
+        assert champion.equals(training.model().json().toString());
+        assert training.view().getBoolean("candidatePending");
+        assert training.view().getInt("shadowChecks") == 0;
+        List<Bar> extended = candles(540);
+        training = complete(extended, horizon, training, extended.get(539).at);
+        assert training.view().getInt("shadowChecks") == 10;
+        assert training.view().getBoolean("candidatePending");
+    }
+
+    private static void secondaryQuoteValidation() throws Exception {
+        JSONObject parsed = MarketFeeds.parseSecondary(new JSONObject(
+            "{\"error\":[],\"result\":{\"XBTUSD\":{\"b\":[\"99\",\"1\",\"3\"],\"a\":[\"101\",\"1\",\"1\"]}}}"), 123);
+        assert parsed.getDouble("mid") == 100;
+        assert parsed.getDouble("imbalance") == 0.5;
+        assert !MarketFeeds.validBook(101, 99);
+        assert !MarketFeeds.validBook(Double.NaN, 99);
     }
 
     private static void guessesAreFrozenBeforeReveal() throws Exception {
