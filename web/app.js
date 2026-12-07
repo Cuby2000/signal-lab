@@ -74,6 +74,11 @@ if (!["all", "stock", "crypto"].includes(marketKind)) marketKind = "all";
 let marketOrder = stored("market-order", "confidence");
 if (!Object.hasOwn(sortOptions, marketOrder)) marketOrder = "confidence";
 let randomOrder = shuffledSymbols();
+let watchQuery = "";
+let watchPinned = stored("watch-pinned", false) === true;
+const callFilters = {all: "All forecast statuses", qualified: "Qualified calls", withheld: "Withheld calls", waiting: "Awaiting a forecast"};
+let watchCall = stored("watch-call", "all");
+if (!Object.hasOwn(callFilters, watchCall)) watchCall = "all";
 let poll = 0;
 let toastTimer;
 let version = 0;
@@ -93,6 +98,14 @@ let paperPeriod = "all";
 let paperView = "account";
 let forwardGroup = "all";
 let paperPending = false;
+let recapMarket = "all";
+let recapSide = "all";
+let recapResult = "all";
+let savedSync = null;
+let challenge = null;
+let challengeMarket = "";
+const savedForecasts = {demo: readSavedForecasts("demo"), live: readSavedForecasts("live")};
+const practiceScores = {demo: readPracticeScore("demo"), live: readPracticeScore("live")};
 const openedDetails = new Set();
 
 function networkOnline() {
@@ -226,6 +239,7 @@ function render() {
       renderTrainingProgress();
       scheduleTrainingPoll();
       renderCalibrationChart();
+      renderChallengeChart();
       break;
     case "paper":
       screen.innerHTML = renderPaper();
@@ -257,10 +271,43 @@ function renderOverview(asset) {
       <div class="section-heading"><h2>Watchlist</h2><a class="text-button" href="#watchlist">View watchlist ${icon("chevron_right")}</a></div>
       <div class="ticker-grid">${tickers.length ? tickers.map(ticker).join("") : '<p class="section-note">Pin a market to see its price here.</p>'}</div>
     </section>
+    ${renderSettlingSoon(tickers)}
     <div class="trade-grid">${renderChart(asset)}${renderForecast(asset)}</div>
+    ${renderDataCheck(asset)}
     <div class="detail-grid">${renderNewsCard(asset)}${renderLearning(asset)}</div>
     <p class="section-note">${icon("info")}${mode === "demo" ? "Sample prices, headlines, and outcomes illustrate how Signal Lab works." :
       "Stocks follow U.S. trading sessions. Crypto trades around the clock. Confidence is a model estimate."}</p>`;
+}
+
+function renderSettlingSoon(tickers) {
+  const upcoming = tickers.map(asset => ({asset, horizon: horizonView(asset), forecast: currentForecast(asset)}))
+    .filter(item => item.forecast)
+    .sort((left, right) => left.forecast.target - right.forecast.target).slice(0, 4);
+  const rows = upcoming.map(({asset, horizon, forecast}) => `<button class="settling-row" type="button"
+    data-action="open-forecast-market" data-symbol="${asset.symbol}" data-horizon="${escapeText(horizon.id)}">
+    <span><strong>${asset.symbol}</strong><small>${escapeText(horizon.label)}</small></span>
+    <span><strong>${oddsUp(forecast)}</strong><small>${neutralForecast(forecast) ? "Call withheld" : forecast.signal === "up" ? "Upside call" : "Downside call"}</small></span>
+    <strong data-countdown="${forecast.target}">${forecastRemaining(forecast.target)}</strong>${icon("chevron_right")}
+  </button>`).join("");
+  return `<section class="panel large-panel settling-panel"><div class="toolbar"><h2>Settling soon</h2></div>
+    ${rows || `<p class="section-note">${tickers.length ? "Waiting for active forecasts on pinned markets." : "Pin a market to follow its forecast deadline."}</p>`}</section>`;
+}
+
+function renderDataCheck(asset) {
+  const [status] = quoteStatus(asset);
+  const horizon = horizonView(asset);
+  const series = horizon.minute ? asset.minuteChart : horizon.daily ? asset.dailyChart : asset.bars;
+  const close = series?.at(-1)?.[0];
+  const checked = asset.newsCheckedAt;
+  const format = value => value > 0 ? timestamp.format(value) : "Waiting for data";
+  const readings = [
+    ["Quote", status, asset.quote?.time],
+    ["Latest close", horizon.minute ? "Minute candles" : horizon.daily ? "Daily candles" : asset.kind === "stock" ? "Regular session" : "Hourly candles", close],
+    ["Headlines checked", mode === "demo" ? "Sample headlines" : !connected || unreachable ? "Cached headlines" : asset.newsUnavailable ? "Feed unavailable" : "Publisher feeds", checked]
+  ];
+  return `<section class="panel large-panel data-check"><div class="toolbar"><h2>Data check</h2><small>${asset.symbol}</small></div>
+    <div class="data-readings">${readings.map(([label, detail, time]) => `<div><small>${label}</small>
+      <strong>${format(time)}</strong><span>${detail}</span></div>`).join("")}</div></section>`;
 }
 
 function quoteStatus(asset) {
@@ -373,6 +420,7 @@ function renderForecast(asset) {
     </div>
     ${forecast.regime ? `<p class="outlook-caption">Market regime: ${escapeText(forecast.regime)}</p>` : ""}
     <p class="forecast-footer">${icon("schedule")}${targetLine}${mode === "live" && (!connected || unreachable) ? " · Saved forecast" : ""}</p>
+    ${saveForecastButton({...forecast, symbol:asset.symbol, horizon:horizon.id})}
     <div class="driver-area"><h3>Confidence reason</h3><p class="forecast-reason">${reason}</p>
       <div class="drivers">${drivers.length ? drivers.join("") : '<span class="driver">No strong contributors</span>'}</div>
       <details class="forecast-explainer" id="confidence-details"${explanationOpen ? " open" : ""}>
@@ -475,8 +523,15 @@ function rankMarkets(left, right) {
   return (marketOrder === "low" || marketOrder === "loss" ? a - b : b - a) || left.name.localeCompare(right.name);
 }
 
-function renderWatchlist() {
-  const assets = state.markets.filter((asset) => marketKind === "all" || asset.kind === marketKind).sort(rankMarkets);
+function renderWatchRows() {
+  const query = watchQuery.trim().toLowerCase();
+  const assets = state.markets.filter(asset => {
+    if (marketKind !== "all" && asset.kind !== marketKind || watchPinned && !pins.includes(asset.symbol)) return false;
+    if (query && !`${asset.symbol} ${asset.name}`.toLowerCase().includes(query)) return false;
+    const forecast = currentForecast(asset);
+    const status = !forecast ? "waiting" : neutralForecast(forecast) ? "withheld" : "qualified";
+    return watchCall === "all" || watchCall === status;
+  }).sort(rankMarkets);
   const rows = assets.map((asset) => {
     const pinned = pins.includes(asset.symbol);
     const forecast = currentForecast(asset);
@@ -491,15 +546,28 @@ function renderWatchlist() {
       <button class="pin-button" type="button" data-action="pin" data-symbol="${asset.symbol}" aria-label="${pinned ? "Unpin" : "Pin"} ${asset.symbol}" aria-pressed="${pinned}">${icon(pinned ? "check" : "add")}</button>
     </div>`;
   });
+  return rows.length ? rows.join("") : `<div class="watch-empty">${blank("No matching markets", "Try another search or clear the filters.", "search")}
+    <button type="button" class="text-button" data-action="clear-watch">Clear filters</button></div>`;
+}
+
+function renderWatchlist() {
+  const marketTypes = {all:"All markets", stock:"Stocks", crypto:"Crypto"};
   return `<section class="panel large-panel"><div class="toolbar"><h2>Markets</h2><div class="filters watch-filters">
-      <select class="filter" id="market-kind" aria-label="Market type">${[["all", "All markets"], ["stock", "Stocks"], ["crypto", "Crypto"]].map(([id, label]) =>
-        `<option value="${id}"${marketKind === id ? " selected" : ""}>${label}</option>`).join("")}</select>
-      <select class="filter" id="market-order" aria-label="Sort markets">${Object.entries(sortOptions).map(([id, label]) =>
-        `<option value="${id}"${marketOrder === id ? " selected" : ""}>${label}</option>`).join("")}</select>
+      <label class="market-search">${icon("search")}<input class="filter" id="watch-query" type="search" aria-label="Search markets"
+        placeholder="Search symbol or name" value="${escapeText(watchQuery)}"></label>
+      ${filterMenu("market-kind", "Market type", marketTypes, marketKind)}
+      ${filterMenu("market-order", "Sort markets", sortOptions, marketOrder)}
+      ${filterMenu("watch-call", "Forecast status", callFilters, watchCall)}
+      <label class="pinned-filter"><input id="watch-pinned" type="checkbox"${watchPinned ? " checked" : ""}> Pinned only</label>
       ${marketOrder === "random" ? '<button class="text-button" type="button" data-action="shuffle">Shuffle</button>' : ""}
     </div></div>
     <div class="watch-row watch-head" aria-hidden="true"><span>Market</span><span>Price</span><span>Change</span><span>Model odds</span><span></span></div>
-    <div class="watch-table">${rows.join("")}</div></section>`;
+    <div class="watch-table" id="watch-rows">${renderWatchRows()}</div></section>`;
+}
+
+function filterMenu(id, label, options, value) {
+  return `<select class="filter" id="${id}" aria-label="${label}">${Object.entries(options).map(([key, name]) =>
+    `<option value="${escapeText(key)}"${value === key ? " selected" : ""}>${escapeText(name)}</option>`).join("")}</select>`;
 }
 
 function selectMarkets(id, value) {
@@ -523,20 +591,18 @@ function renderPaper() {
   if (paperView === "forward") return tabs + renderForwardTest(p);
   const gain = p.equity - p.start;
   const increase = gain >= 0;
-  const signed = (value) => `${value < 0 ? "−" : "+"}${money(Math.abs(value))}`;
+
   const conviction = (item) => Number.isFinite(item.edge) ? `${(100 * item.edge).toFixed(2)}% estimated net edge at entry` :
     `${percent(item.side > 0 ? item.probability : 1 - item.probability)} directional probability`;
   const line = p.demo ? "Sample workspace" : p.readable === false ? "Saved account unavailable" :
     !p.enabled ? "New positions paused" : !connected || unreachable ? "Offline · Saved balances" : "Waiting for qualified forecasts";
   const positionRows = p.open.map(item => `<div class="paper-row">
     <div><strong>${escapeText(item.market)} · ${item.side > 0 ? "Long" : "Short"}</strong><small>${escapeText(item.horizon)} · ${conviction(item)}</small><small>Closes ${timestamp.format(item.target)}</small></div>
-    <span>${money(item.collateral)}</span><strong class="${item.unrealised >= 0 ? "positive" : "negative"}">${signed(item.unrealised)}</strong></div>`).join("");
-  const tradeRows = p.recent.map(item => `<div class="paper-row">
-    <div><strong>${escapeText(item.market)} · ${item.side > 0 ? "Long" : "Short"}</strong><small>${timestamp.format(item.closed)} · ${conviction(item)}</small><small>Fees ${money(item.entryFee + item.exitFee)}</small></div>
-    <span>${money(item.entry)} → ${money(item.exit)}</span><strong class="${item.profit >= 0 ? "positive" : "negative"}">${signed(item.profit)}</strong></div>`).join("");
+    <span>${money(item.collateral)}</span><strong class="${item.unrealised >= 0 ? "positive" : "negative"}">${signedMoney(item.unrealised)}</strong></div>`).join("");
+
   return tabs + `<section class="panel paper-equity">
     <div class="paper-hero"><div><p>Virtual account value</p><h2>${money(p.equity)}</h2>
-      <span class="paper-return">${increase ? "+" : "−"}${Math.abs(100 * gain / p.start).toFixed(2)}% · ${signed(gain)} since start</span></div>
+      <span class="paper-return">${increase ? "+" : "−"}${Math.abs(100 * gain / p.start).toFixed(2)}% · ${signedMoney(gain)} since start</span></div>
       <div class="paper-status"><span>${escapeText(p.enabled && !p.demo && p.readable !== false && connected ? (p.saving ? "Saving account" : p.audit?.passed ? "Auto trading on" : "Awaiting verified strategy") : line)}</span>
         ${p.demo ? '<button class="primary-button" type="button" data-action="mode" data-mode="live">Use live prices</button>' :
           `<button class="primary-button" type="button" data-action="paper-toggle"${p.readable === false ? " disabled" : ""}>${p.enabled ? "Pause entries" : "Resume entries"}</button>`}</div></div>
@@ -548,21 +614,87 @@ function renderPaper() {
     </section>
     <div class="model-summary paper-summary">
       ${metric("stars", money(p.cash), "Available cash", "Funds available for new positions")}
-      ${metric("trending_up", signed(p.realised), "Realized P&L", `${p.trades} positions closed`)}
+      ${metric("trending_up", signedMoney(p.realised), "Realized P&L", `${p.trades} positions closed`)}
       ${metric("query_stats", percent(p.drawdown), "Max drawdown", "Largest drop from a recorded peak")}
       ${metric("check", money(p.paid), "Fees paid", p.trades ? `${percent(p.wins / p.trades)} of closed positions profitable` : "No closed positions yet")}
     </div>
-    <div class="paper-activity">
-      <section class="panel large-panel"><div class="toolbar"><h2>Open positions</h2><small>${p.open.length} of 5</small></div>
-        ${positionRows || '<p class="paper-empty">Waiting for a fresh, qualified forecast with enough estimated edge to cover simulated costs.</p>'}</section>
-      <section class="panel large-panel"><div class="toolbar"><h2>Closed trades</h2></div>
-        ${tradeRows || '<p class="paper-empty">Completed trades will appear here with their fills, fees, and net result.</p>'}</section>
-    </div>
+    <section class="panel large-panel"><div class="toolbar"><h2>Open positions</h2><small>${p.open.length} of 5</small></div>
+      ${positionRows || '<p class="paper-empty">Waiting for a fresh, qualified forecast with enough estimated edge to cover simulated costs.</p>'}</section>
+    ${renderPaperRecap(p, conviction)}
     <section class="panel large-panel paper-rules"><div class="toolbar"><h2>What the simulator checked</h2></div>
       <div class="paper-checks"><span><b>${p.unqualified || 0}</b> awaiting validation</span><span><b>${p.neutral}</b> unusual activity</span><span><b>${p.cost}</b> insufficient net edge</span>
         <span><b>${p.expired}</b> expired before a fill</span><span><b>${p.orders}</b> positions opened</span></div>
       <details><summary>Fills and trading costs</summary><p>Entries use a fresh observed price after the forecast was issued. Positions close at the target candle or the next observed price if that close is missing. Each position uses at most 18% of equity and one position per market. Shorts are fully collateralized. Fees per side are 0.10% for crypto and 0.01% for stocks. Quotes use the observed or assumed spread plus modeled slippage.</p></details>
     </section>${renderPaperAudit(p.audit)}`;
+}
+
+function signedMoney(value) {
+  return `${value < 0 ? "−" : value > 0 ? "+" : ""}${money(Math.abs(value))}`;
+}
+
+function filteredPaperTrades(paper) {
+  return paper.recent.filter(trade => {
+    const side = trade.side > 0 ? "long" : "short";
+    const result = trade.profit > 0 ? "gain" : trade.profit < 0 ? "loss" : "even";
+    return (recapMarket === "all" || trade.market === recapMarket) &&
+      (recapSide === "all" || side === recapSide) && (recapResult === "all" || result === recapResult);
+  });
+}
+
+function renderPaperRecap(paper, conviction) {
+  const trades = filteredPaperTrades(paper);
+  const summary = trades.reduce((totals, trade) => {
+    totals.net += trade.profit;
+    totals.fees += trade.entryFee + trade.exitFee;
+    if (trade.profit > 0) totals.wins++;
+    if (!totals.best || trade.profit > totals.best.profit) totals.best = trade;
+    if (!totals.worst || trade.profit < totals.worst.profit) totals.worst = trade;
+    return totals;
+  }, {net:0, fees:0, wins:0, best:null, worst:null});
+  const rows = trades.map(item => `<div class="paper-row">
+    <div><strong>${escapeText(item.market)} · ${item.side > 0 ? "Long" : "Short"}</strong>
+      <small>${timestamp.format(item.closed)} · ${conviction(item)}</small><small>Fees ${money(item.entryFee + item.exitFee)}</small></div>
+    <span>${money(item.entry)} → ${money(item.exit)}</span>
+    <strong class="${item.profit >= 0 ? "positive" : "negative"}">${signedMoney(item.profit)}</strong></div>`).join("");
+  const highlight = trade => trade ? `${escapeText(trade.market)} · ${signedMoney(trade.profit)}` : "—";
+  return `<section class="panel large-panel paper-recap"><div class="toolbar"><div><h2>Paper trading recap</h2>
+    <p class="section-note">${trades.length} of ${paper.recent.length} shown · latest 35 closed trades</p></div>
+    <button type="button" class="text-button" data-action="paper-csv"${trades.length ? "" : " disabled"}>${icon("download")}Download CSV</button></div>
+    <div class="filters">
+      ${selectMarkets("recap-market", recapMarket)}
+      ${filterMenu("recap-side", "Trade direction", {all:"All directions", long:"Long", short:"Short"}, recapSide)}
+      ${filterMenu("recap-result", "Trade result", {all:"All results", gain:"Gains", loss:"Losses", even:"Break even"}, recapResult)}
+    </div>
+    <div class="validation-cards recap-cards">
+      <div><small>Net profit or loss</small><strong id="recap-net">${trades.length ? signedMoney(summary.net) : "—"}</strong></div>
+      <div><small>Fees paid</small><strong>${trades.length ? money(summary.fees) : "—"}</strong></div>
+      <div><small>Win rate</small><strong>${trades.length ? percent(summary.wins / trades.length) : "—"}</strong></div>
+      <div><small>Best and worst trades</small><strong>${highlight(summary.best)}</strong><span>${highlight(summary.worst)}</span></div>
+    </div>
+    ${rows || `<p class="paper-empty">${paper.recent.length ? "No closed trades match these filters." : "Closed trades will appear here with their fills, fees, and net results."}</p>`}
+  </section>`;
+}
+
+function exportPaperCsv() {
+  if (!paperState) return;
+  const trades = filteredPaperTrades(paperState);
+  if (!trades.length) return;
+  const label = ["market", "horizon", "side", "opened_at_utc", "closed_at_utc", "entry_price", "exit_price", "fees_usd", "net_pnl_usd"];
+  const csvField = value => `"${String(value ?? "").replaceAll('"', '""')}"`;
+  const rows = trades.map(trade => [trade.market, trade.horizon, trade.side > 0 ? "long" : "short",
+    new Date(trade.at).toISOString(), new Date(trade.closed).toISOString(), trade.entry, trade.exit,
+    trade.entryFee + trade.exitFee, trade.profit]);
+  const csv = [label, ...rows].map(row => row.map(csvField).join(",")).join("\r\n") + "\r\n";
+  if (native) {
+    native.savePaperCsv(csv);
+    return;
+  }
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([csv], {type:"text/csv;charset=utf-8"}));
+  link.href = url;
+  link.download = "SignalLab-paper-trades.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function renderForwardTest(paper) {
@@ -706,7 +838,7 @@ async function readPaper(toggle) {
       if (mode !== requestedMode) return;
       paperState = next;
     }
-    if (route === "paper" && document.activeElement?.id !== "forward-group") render();
+    if (route === "paper" && !document.activeElement?.matches("#forward-group, #recap-market, #recap-side, #recap-result")) render();
   } catch {
     if (toggle != null || !paperState) showToast("The paper account could not be reached.");
   } finally {
@@ -717,9 +849,12 @@ async function readPaper(toggle) {
 
 function renderModel() {
   const tabs = `<div class="segment model-tabs" role="group" aria-label="Model view">${[
-    ["training", "Live training"], ["validation", "Validation"], ["history", "Forecast history"]].map(([key, label]) =>
+    ["training", "Live training"], ["validation", "Validation"], ["history", "Forecast history"],
+    ["saved", "Saved forecasts"], ["challenge", "Guess the close"]].map(([key, label]) =>
       `<button type="button" data-action="model-tab" data-tab="${key}" aria-pressed="${modelTab === key}">${label}</button>`).join("")}</div>`;
   if (modelTab === "validation") return tabs + renderValidation();
+  if (modelTab === "saved") return tabs + renderSavedForecasts();
+  if (modelTab === "challenge") return tabs + renderChallenge();
   const assets = state.markets.filter((asset) => modelFilter === "all" || asset.symbol === modelFilter);
   if (modelTab === "training") return tabs + renderTraining(state.markets);
   const choices = assets.flatMap(horizonChoices);
@@ -1009,8 +1144,224 @@ function historyRow(item) {
     <div class="watch-asset">${assetMark(item.symbol)}<div><strong>${item.symbol}</strong><small>${escapeText(item.horizonLabel || "")} · ${timestamp.format(item.issued)}</small></div></div>
     <div><strong>${direction}${neutralForecast(item) ? "" : ` · ${confidence(item)}`}</strong><small>${Number.isFinite(item.estimate) ? `Est. ${money(item.estimate)}` : `From ${money(item.price)}`}</small></div>
     <div><strong>${item.actual ? money(item.actual) : "—"}</strong><small>${timestamp.format(item.target)}</small></div>
-    <span class="result-chip ${outcome}">${resultText(item.status)}</span>
+    <div class="history-actions"><span class="result-chip ${outcome}">${resultText(item.status)}</span>${saveForecastButton(item, true)}</div>
   </div>`;
+}
+
+function forecastKey(item) {
+  return `${item.symbol}:${item.horizon}:${item.reference}:${item.issued}`;
+}
+
+function readSavedForecasts(source) {
+  const rows = stored(`bookmarks-${source}`, []);
+  if (!Array.isArray(rows)) return [];
+  return rows.filter(item => item && symbols.includes(item.symbol) && /^[a-z0-9]+$/.test(item.horizon) &&
+    [item.reference, item.issued, item.target, item.probability, item.price].every(Number.isFinite)).slice(0, 50);
+}
+
+function saveForecastButton(item, compact = false) {
+  if (!Number.isFinite(item.reference) || !Number.isFinite(item.issued)) return "";
+  const key = forecastKey(item);
+  const saved = savedForecasts[mode].some(row => forecastKey(row) === key);
+  const title = saved ? "Open saved forecasts" : "Save forecast";
+  return `<button type="button" class="${compact ? "text-button history-save" : "forecast-save"}"
+    data-action="save-forecast" data-key="${escapeText(key)}" aria-label="${title}" title="${title}">
+    ${icon(saved ? "bookmark" : "bookmark_add")}${compact ? "" : saved ? "Saved forecast" : "Save forecast"}</button>`;
+}
+
+function saveForecast(key) {
+  const rows = savedForecasts[mode];
+  if (rows.some(item => forecastKey(item) === key)) {
+    openSavedForecasts();
+    return;
+  }
+  if (rows.length >= 50) {
+    showToast("You have 50 saved forecasts in this mode. Remove one to make room.");
+    return;
+  }
+  const asset = market(key.split(":")[0]);
+  const forecasts = asset ? [...horizonChoices(asset).filter(item => item.forecast).map(item =>
+    ({...item.forecast, horizon:item.id, horizonLabel:item.label})), ...asset.history] : [];
+  const source = forecasts.find(item => forecastKey({...item, symbol:asset.symbol}) === key);
+  if (!source) return;
+  const {horizon, horizonLabel, reference, issued, target, probability, price, signal, status, actual} = source;
+  rows.unshift({symbol:asset.symbol, horizon, horizonLabel, reference, issued, target, probability, price, signal, status, actual, note:""});
+  remember(`bookmarks-${mode}`, rows);
+  render();
+  screen.querySelector(`[data-action="save-forecast"][data-key="${CSS.escape(key)}"]`)?.focus({preventScroll:true});
+  showToast("Forecast saved in Model → Saved forecasts.");
+}
+
+function openSavedForecasts() {
+  modelTab = "saved";
+  if (route !== "model") location.hash = "model";
+  else {
+    render();
+    syncSavedForecasts();
+  }
+}
+
+function renderSavedForecasts() {
+  const rows = savedForecasts[mode];
+  const cards = rows.map(item => {
+    const key = forecastKey(item);
+    const status = item.status === "pending" && item.target <= Date.now() ?
+      (item.notFound ? "Outcome unavailable" : "Awaiting close") : resultText(item.status);
+    return `<article class="saved-forecast">
+      <div class="saved-heading"><button type="button" class="text-button" data-action="open-forecast-market"
+        data-symbol="${item.symbol}" data-horizon="${escapeText(item.horizon)}">${item.symbol} · ${escapeText(item.horizonLabel)} ${icon("chevron_right")}</button>
+        <button type="button" class="text-button" data-action="remove-saved" data-key="${escapeText(key)}"
+          aria-label="Remove saved ${item.symbol} forecast">${icon("delete")}</button></div>
+      <div class="saved-numbers">
+        <div><small>Original odds</small><strong>${oddsUp(item)}</strong><span>${neutralForecast(item) ? "Call withheld" : item.signal === "up" ? "Upside call" : "Downside call"}</span></div>
+        <div><small>Target close</small><strong>${item.actual > 0 ? money(item.actual) : status}</strong>
+          <span>${timestamp.format(item.target)}${item.actual > 0 ? ` · ${status}` : ""}</span></div>
+      </div>
+      <label class="saved-note-label"><span>Private note</span><textarea class="filter saved-note" data-key="${escapeText(key)}"
+        maxlength="240" rows="2" aria-label="Private note for ${item.symbol}">${escapeText(item.note || "")}</textarea></label>
+    </article>`;
+  }).join("");
+  return `<section class="panel large-panel"><div class="toolbar"><div><h2>Saved forecasts</h2>
+    <p class="section-note">${rows.length} of 50 saved · ${mode === "demo" ? "Sample data" : "Live data"}</p></div></div>
+    ${cards || blank("No saved forecasts", "Save a forecast from Overview or Forecast History to follow its outcome.", "bookmark")}</section>`;
+}
+
+async function syncSavedForecasts() {
+  if (route !== "model" || modelTab !== "saved" || !savedForecasts[mode].length || !native && !connected) return;
+  const source = mode;
+  if (savedSync?.source === source) return;
+  const request = {source};
+  savedSync = request;
+  const requested = savedForecasts[source].filter(row => row.status === "pending").map(forecastKey);
+  if (!requested.length) {
+    savedSync = null;
+    return;
+  }
+  const keys = requested.join(",");
+  try {
+    let matches;
+    if (native) {
+      matches = JSON.parse(native.savedForecastOutcomes(source === "demo", keys));
+    } else {
+      const query = new URLSearchParams({mode:source, keys});
+      const response = await fetch(`api/saved-forecasts?${query}`, {cache:"no-store"});
+      if (!response.ok) return;
+      matches = await response.json();
+    }
+    let changed = false;
+    for (const row of savedForecasts[source]) {
+      const key = forecastKey(row);
+      if (!requested.includes(key)) continue;
+      const outcome = matches[key];
+      const missing = !outcome && row.target <= Date.now();
+      if (Boolean(row.notFound) !== missing) {
+        row.notFound = missing;
+        changed = true;
+      }
+      if (outcome && (row.status !== outcome.status || row.actual !== outcome.actual)) {
+        row.status = outcome.status;
+        row.actual = outcome.actual;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    remember(`bookmarks-${source}`, savedForecasts[source]);
+    if (source === mode && route === "model" && modelTab === "saved" && !document.activeElement?.matches(".saved-note")) render();
+  } catch {
+    // The local forecast snapshot remains available when outcome lookup fails.
+  } finally {
+    if (savedSync === request) savedSync = null;
+  }
+}
+
+function readPracticeScore(source) {
+  const score = stored(`practice-${source}`, {});
+  const count = value => Number.isInteger(value) && value >= 0 ? value : 0;
+  return {correct:count(score.correct), attempts:count(score.attempts), draws:count(score.draws),
+    streak:count(score.streak), best:count(score.best), last:typeof score.last === "string" ? score.last : ""};
+}
+
+function renderChallenge() {
+  const asset = market(challengeMarket || selected) || state.markets[0];
+  const score = practiceScores[mode];
+  const result = challenge?.result;
+  const subtitle = asset.kind === "crypto" ? "Hourly crypto closes" : "Regular-session stock closes";
+  const metrics = `<div class="data-readings practice-metrics">
+    <div><small>Correct guesses</small><strong>${score.correct} of ${score.attempts}</strong><span>${score.draws} draws</span></div>
+    <div><small>Current streak</small><strong>${score.streak}</strong></div>
+    <div><small>Best streak</small><strong>${score.best}</strong></div></div>`;
+  const chart = challenge ? `<div class="challenge-round">
+    <div class="challenge-caption"><span>20 saved closes · ${timestamp.format(challenge.points.at(-1)[0])}</span>
+      <strong>${money(challenge.points.at(-1)[1])}</strong></div>
+    <canvas id="challenge-chart" class="challenge-chart" role="img"
+      aria-label="${result ? "Historical chart and revealed next close" : "Historical chart through the last known close"}"></canvas>
+    ${result ? `<p class="challenge-result" role="status"><strong>${result === "draw" ? "Draw · Flat close" : result === "correct" ? "Correct" : "Missed"}</strong>
+      <span>${timestamp.format(challenge.target[0])} · ${money(challenge.target[1])}</span></p>
+      <button type="button" class="primary-button" id="challenge-next" data-action="challenge-start">Next round</button>` :
+      `<div class="practice-actions"><button type="button" class="primary-button" data-action="challenge-answer" data-answer="up">${icon("arrow_upward")}Up</button>
+        <button type="button" class="primary-button" data-action="challenge-answer" data-answer="down">${icon("arrow_downward")}Down</button></div>`}
+  </div>` : `<p class="section-note" id="challenge-empty">Guess which way the next saved close moved.</p>
+    <button type="button" class="primary-button" data-action="challenge-start">Start a round</button>`;
+  return `<section class="panel large-panel practice-panel"><div class="toolbar"><div><h2>Guess the close</h2>
+    <p class="section-note">Historical practice · ${subtitle}</p></div>
+    ${filterMenu("challenge-market", "Practice market", Object.fromEntries(state.markets.map(item => [item.symbol, item.symbol])), asset.symbol)}</div>
+    ${metrics}${chart}</section>`;
+}
+
+function startChallenge() {
+  const asset = market(challengeMarket || selected) || state.markets[0];
+  challengeMarket = asset.symbol;
+  const bars = (asset.bars || []).filter(point => Number.isFinite(point[0]) && point[0] <= state.now && Number.isFinite(point[1]) && point[1] > 0);
+  const candidates = [];
+  for (let index = 20; index < bars.length; index++) {
+    const history = bars.slice(index - 20, index + 1);
+    if (history.some((point, i) => i > 0 && (point[0] <= history[i - 1][0] ||
+        asset.kind === "crypto" && point[0] - history[i - 1][0] !== 3600_000))) continue;
+    candidates.push(index);
+  }
+  if (!candidates.length) {
+    challenge = null;
+    render();
+    byId("challenge-empty").textContent = "This market needs 21 saved closes for a round.";
+    return;
+  }
+  const score = practiceScores[mode];
+  const fresh = candidates.filter(index => `${asset.symbol}:${bars[index][0]}` !== score.last);
+  const choices = fresh.length ? fresh : candidates;
+  const target = choices[Math.floor(Math.random() * choices.length)];
+  challenge = {key:`${asset.symbol}:${bars[target][0]}`, points:bars.slice(target - 20, target), target:bars[target], result:null};
+  render();
+  screen.querySelector('[data-action="challenge-answer"]')?.focus({preventScroll:true});
+}
+
+function answerChallenge(answer) {
+  if (!challenge || challenge.result || !["up", "down"].includes(answer)) return;
+  const previous = challenge.points.at(-1)[1];
+  const next = challenge.target[1];
+  const score = practiceScores[mode];
+  if (previous === next) {
+    challenge.result = "draw";
+    score.draws++;
+  } else {
+    score.attempts++;
+    const correct = (answer === "up") === (next > previous);
+    challenge.result = correct ? "correct" : "missed";
+    score.streak = correct ? score.streak + 1 : 0;
+    if (correct) score.correct++;
+    score.best = Math.max(score.best, score.streak);
+  }
+  score.last = challenge.key;
+  remember(`practice-${mode}`, score);
+  render();
+  byId("challenge-next")?.focus({preventScroll:true});
+}
+
+function renderChallengeChart() {
+  const canvas = byId("challenge-chart");
+  if (!canvas || !challenge) return;
+  const reference = challenge.points.at(-1)[1];
+  const graph = challenge.points.map(point => (point[1] / reference - 1) * 100);
+  drawTrialGraph(canvas, {reference, graph, revealed:challenge.result ? challenge.target[1] : null});
 }
 
 const FIRST_PARTY = new Set(["Federal Reserve", "SEC", "Apple Newsroom", "NVIDIA Newsroom", "Bureau of Labor Statistics",
@@ -1705,7 +2056,15 @@ async function load(operation = "snapshot", quiet = false, symbol = "") {
     if (request !== version || next.mode !== mode) return;
     unreachable = false;
     state = next;
-    render();
+    if (document.activeElement?.id === "watch-query" && route === "watchlist") {
+      syncHeader();
+      byId("watch-rows").innerHTML = renderWatchRows();
+    } else if (document.activeElement?.matches(".saved-note, #forward-group, #recap-market, #recap-side, #recap-result")) {
+      syncHeader();
+    } else {
+      render();
+    }
+    syncSavedForecasts();
     if (next.refreshing || next.training || next.newsRefreshing || next.minuteRefreshing) {
       poll = setTimeout(() => load("snapshot", true), next.minuteRefreshing ? 650 : 1200);
     }
@@ -1719,12 +2078,17 @@ async function load(operation = "snapshot", quiet = false, symbol = "") {
   }
 }
 
-function selectAsset(symbol) {
-  if (!market(symbol)) return;
+function selectAsset(symbol, horizonId) {
+  const asset = market(symbol);
+  if (!asset) return;
   selected = symbol;
   remember("asset", symbol);
-  const horizon = horizonView(market(symbol));
-  range = horizon.minute ? "1H" : (horizon.daily || horizon.bars >= 10 && market(symbol).kind === "stock") ? "6M" : "1D";
+  if (horizonId && horizonChoices(asset).some(item => item.id === horizonId)) {
+    chosenHorizons[asset.kind] = horizonId;
+    remember(`horizon-${asset.kind}`, horizonId);
+  }
+  const horizon = horizonView(asset);
+  range = horizon.minute ? "1H" : (horizon.daily || horizon.bars >= 10 && asset.kind === "stock") ? "6M" : "1D";
   if (route !== "overview") location.hash = "overview";
   else {
     render();
@@ -1786,6 +2150,7 @@ function selectMode(next) {
   if (!["live", "demo"].includes(next)) return;
   if (mode !== next) {
     mode = next;
+    challenge = null;
     paperState = null;
     remember("mode", mode);
     state = null;
@@ -1835,6 +2200,38 @@ document.addEventListener("click", (event) => {
     case "asset":
       selectAsset(symbol);
       break;
+    case "open-forecast-market":
+      selectAsset(symbol, button.dataset.horizon);
+      break;
+    case "save-forecast":
+      saveForecast(button.dataset.key);
+      break;
+    case "remove-saved":
+      savedForecasts[mode] = savedForecasts[mode].filter(item => forecastKey(item) !== button.dataset.key);
+      remember(`bookmarks-${mode}`, savedForecasts[mode]);
+      render();
+      screen.querySelector('.model-tabs [aria-pressed="true"]')?.focus({preventScroll:true});
+      break;
+    case "clear-watch":
+      watchQuery = "";
+      watchPinned = false;
+      watchCall = "all";
+      marketKind = "all";
+      remember("watch-pinned", watchPinned);
+      remember("watch-call", watchCall);
+      remember("market-kind", marketKind);
+      render();
+      byId("watch-query")?.focus();
+      break;
+    case "challenge-start":
+      startChallenge();
+      break;
+    case "challenge-answer":
+      answerChallenge(button.dataset.answer);
+      break;
+    case "paper-csv":
+      exportPaperCsv();
+      break;
     case "pin":
       if (!market(symbol)) break;
       pins = pins.includes(symbol) ? pins.filter((item) => item !== symbol) : [...pins, symbol];
@@ -1850,9 +2247,11 @@ document.addEventListener("click", (event) => {
       location.hash = "model";
       break;
     case "model-tab":
-      if (["training", "validation", "history"].includes(button.dataset.tab)) {
+      if (["training", "validation", "history", "saved", "challenge"].includes(button.dataset.tab)) {
         modelTab = button.dataset.tab;
         render();
+        screen.querySelector('.model-tabs [aria-pressed="true"]')?.focus({preventScroll:true});
+        syncSavedForecasts();
       }
       break;
     case "paper-view":
@@ -1918,6 +2317,18 @@ document.addEventListener("click", (event) => {
   }
 });
 
+document.addEventListener("input", (event) => {
+  if (event.target.id === "watch-query") {
+    watchQuery = event.target.value;
+    byId("watch-rows").innerHTML = renderWatchRows();
+  } else if (event.target.matches(".saved-note")) {
+    const item = savedForecasts[mode].find(row => forecastKey(row) === event.target.dataset.key);
+    if (!item) return;
+    item.note = event.target.value.slice(0, 240);
+    remember(`bookmarks-${mode}`, savedForecasts[mode]);
+  }
+});
+
 document.addEventListener("change", (event) => {
   const id = event.target.id;
   const value = event.target.value;
@@ -1942,6 +2353,21 @@ document.addEventListener("change", (event) => {
     marketOrder = value;
     remember("market-order", value);
     if (value === "random") randomOrder = shuffledSymbols();
+  } else if (id === "watch-pinned") {
+    watchPinned = event.target.checked;
+    remember("watch-pinned", watchPinned);
+  } else if (id === "watch-call" && Object.hasOwn(callFilters, value)) {
+    watchCall = value;
+    remember("watch-call", watchCall);
+  } else if (id === "challenge-market" && market(value)) {
+    challengeMarket = value;
+    challenge = null;
+  } else if (id === "recap-market") {
+    recapMarket = value;
+  } else if (id === "recap-side") {
+    recapSide = value;
+  } else if (id === "recap-result") {
+    recapResult = value;
   } else if (id === "forward-group") {
     forwardGroup = value;
   } else if (id === "forecast-market") {
@@ -2013,14 +2439,16 @@ setInterval(() => {
 window.addEventListener("resize", () => {
   if (route === "paper") renderPaperChart();
   if (route === "model" && modelTab === "validation") renderCalibrationChart();
+  if (route === "model" && modelTab === "challenge") renderChallengeChart();
 });
 setInterval(() => {
   if (document.hidden || route !== "overview") return;
-  const countdown = screen.querySelector("[data-countdown]");
-  if (!countdown) return;
-  const target = Number(countdown.dataset.countdown);
-  if (target <= Date.now()) render();
-  else countdown.textContent = forecastRemaining(target);
+  const countdowns = Array.from(screen.querySelectorAll("[data-countdown]"));
+  if (countdowns.some(item => Number(item.dataset.countdown) <= Date.now())) {
+    render();
+    return;
+  }
+  for (const countdown of countdowns) countdown.textContent = forecastRemaining(Number(countdown.dataset.countdown));
 }, 1000);
 
 setInterval(() => {

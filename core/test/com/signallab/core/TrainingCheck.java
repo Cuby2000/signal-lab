@@ -38,6 +38,7 @@ public final class TrainingCheck {
         liveExperienceLearnsAndSurvivesCheckpoints();
         liveCandidateNeedsIndependentEvidence();
         hourlyReturnsWaitForMinuteEntry();
+        savedForecastsUseFullExactHistory();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -637,6 +638,40 @@ public final class TrainingCheck {
         assert returns.view(horizon).getInt("labels") == 1;
         assert !returns.needed(hourly, minutes, horizon, 0);
         assert returns.update(Market.BTC, horizon, replay, minutes, 0, monitor(horizon)) == 0;
+    }
+
+    private static void savedForecastsUseFullExactHistory() throws Exception {
+        InstrumentState btc = new InstrumentState(Market.BTC);
+        Horizon horizon = Horizon.FOUR_HOURS;
+        HorizonState holder = btc.horizons.get(horizon);
+        holder.model = new LearningModel();
+        double[] features = new double[LearningModel.FEATURE_COUNT];
+        features[0] = 1;
+        long start = 90 * Market.DAY;
+        for (int i = 0; i < 8; i++) {
+            long reference = start + i * Market.HOUR;
+            Bar bar = new Bar(reference, 100, 103, 98, 100, 3);
+            Forecast forecast = new Forecast(bar, reference + 1000, horizon.target(reference), features, 0, holder.model, horizon);
+            if (i < 4) forecast.settle(102, holder.model);
+            holder.forecasts.add(forecast);
+        }
+
+        ForecastEngine engine = new ForecastEngine(new ForecastEngine.Store() {
+            @Override public String read() { return null; }
+            @Override public void write(String value) {}
+        });
+        engine.restoreLearning(new JSONObject().put("version", 1).put("BTC", btc.json()).toString());
+        String oldest = "BTC:4h:" + start + ":" + (start + 1000);
+        long lastRef = start + 7 * Market.HOUR;
+        String pending = "BTC:4h:" + lastRef + ":" + (lastRef + 1000);
+        String wrongIssued = "BTC:4h:" + start + ":" + start;
+        assert btc.view(System.currentTimeMillis(), false).getJSONArray("history").length() == 2;
+        JSONObject found = new JSONObject(engine.savedForecastOutcomes(false, oldest + "," + pending + "," + wrongIssued));
+        assert found.length() == 2;
+        assert found.getJSONObject(oldest).getDouble("actual") == 102;
+        assert "pending".equals(found.getJSONObject(pending).getString("status"));
+        assert new JSONObject(engine.savedForecastOutcomes(true, oldest)).length() == 0;
+        assert new JSONObject(engine.savedForecastOutcomes(false, String.join(",", Collections.nCopies(51, oldest)))).length() == 0;
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

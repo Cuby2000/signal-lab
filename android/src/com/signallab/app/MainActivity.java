@@ -38,6 +38,9 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_TRAINING = 12;
     private static final int IMPORT_TRAINING = 13;
     private static final int TRAINING_NOTIFICATIONS = 14;
+    private static final int EXPORT_PAPER = 15;
+    private static final int MAX_PAPER_CSV_BYTES = 32 * 1024;
+    private String pendingPaperCsv;
     private WebView page;
     private boolean monitoringConnection;
     private final ConnectivityManager.NetworkCallback connection = new ConnectivityManager.NetworkCallback() {
@@ -52,6 +55,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if (saved != null) pendingPaperCsv = saved.getString("paper-export");
         AndroidRuntime.schedule(this);
         page = new WebView(this);
         page.setBackgroundColor(0xfff6f7fb);
@@ -89,6 +93,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onSaveInstanceState(Bundle out) {
         page.saveState(out);
+        if (pendingPaperCsv != null) out.putString("paper-export", pendingPaperCsv);
         super.onSaveInstanceState(out);
     }
 
@@ -99,6 +104,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == EXPORT_PAPER) {
+            String csv = pendingPaperCsv;
+            pendingPaperCsv = null;
+            Uri file = data == null ? null : data.getData();
+            if (result == RESULT_OK && csv != null && file != null && "content".equals(file.getScheme())) {
+                new Thread(() -> exportPaperCsv(file, csv), "paper-export").start();
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri file = data.getData();
         if (!"content".equals(file.getScheme())) return;
@@ -114,6 +128,30 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Restore", (dialog, button) ->
                     new Thread(() -> importData(file, false), "learning-restore").start())
                 .show();
+        }
+    }
+
+    private void exportPaperCsv(Uri file, String csv) {
+        try (OutputStream output = getContentResolver().openOutputStream(file, "wt")) {
+            if (output == null) throw new IOException("Could not open paper export destination");
+            output.write(csv.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException | SecurityException error) {
+            backupResult("Could not save paper trades.", false);
+            return;
+        }
+        backupResult("Paper trades saved.", false);
+    }
+
+    private void pickPaperFile(String csv) {
+        if (pendingPaperCsv != null) return;
+        Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("text/csv").putExtra(Intent.EXTRA_TITLE, "SignalLab-paper-trades.csv");
+        pendingPaperCsv = csv;
+        try {
+            startActivityForResult(picker, EXPORT_PAPER);
+        } catch (ActivityNotFoundException unavailable) {
+            pendingPaperCsv = null;
+            backupResult("The Android file picker is unavailable.", false);
         }
     }
 
@@ -364,6 +402,19 @@ public final class MainActivity extends Activity {
                     != PackageManager.PERMISSION_GRANTED) {
                 runOnUiThread(() -> requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, TRAINING_NOTIFICATIONS));
             }
+        }
+
+        @JavascriptInterface public String savedForecastOutcomes(boolean demo, String keys) {
+            try {
+                return AndroidRuntime.engine(MainActivity.this).savedForecastOutcomes(demo, keys);
+            } catch (JSONException | IllegalStateException unavailable) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface public void savePaperCsv(String csv) {
+            if (csv == null || csv.length() > MAX_PAPER_CSV_BYTES || csv.getBytes(StandardCharsets.UTF_8).length > MAX_PAPER_CSV_BYTES) return;
+            runOnUiThread(() -> pickPaperFile(csv));
         }
 
         @JavascriptInterface public void learningBackup(boolean export) {

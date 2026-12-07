@@ -51,15 +51,16 @@ public final class Preview {
     public static void main(String[] args) throws IOException {
         configureProxy();
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 3000;
+        String bindAddress = args.length > 1 ? args[1] : "127.0.0.1";
         Preview app = new Preview(Paths.get(".data", "preview-state-v1.json"));
-        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 32);
+        HttpServer server = HttpServer.create(new InetSocketAddress(bindAddress, port), 32);
         server.createContext("/", app::respond);
         server.setExecutor(Executors.newFixedThreadPool(6));
         server.start();
         Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay(() -> {
             if (app.liveOpened.get()) app.engine.refresh(false);
         }, 30, 30, TimeUnit.MINUTES);
-        System.out.println("Signal Lab preview listening on " + port);
+        System.out.println("Signal Lab preview listening on " + bindAddress + ":" + port);
     }
 
     private static void configureProxy() {
@@ -84,6 +85,9 @@ public final class Preview {
             } else if (path.equals("/api/state") && method.equals("GET")) {
                 boolean demo = !"live".equals(parameter(query, "mode"));
                 json(exchange, engine.snapshot(demo, focus));
+            } else if (path.equals("/api/saved-forecasts") && method.equals("GET")) {
+                boolean demo = !"live".equals(parameter(query, "mode"));
+                json(exchange, engine.savedForecastOutcomes(demo, parameter(query, "keys")));
             } else if (path.equals("/api/refresh") && method.equals("POST")) {
                 liveOpened.set(true);
                 engine.refresh(true);

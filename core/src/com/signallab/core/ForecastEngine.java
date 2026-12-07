@@ -720,16 +720,54 @@ public final class ForecastEngine {
         return persisted.toString();
     }
 
+    private void updateSample(long now) throws JSONException {
+        if (!sample.isEmpty() && now / Market.MINUTE == demoAt / Market.MINUTE) return;
+        for (Market market : Market.values()) sample.put(market, Demo.build(market, now));
+        demoAt = now;
+    }
+
+    public synchronized String savedForecastOutcomes(boolean demo, String keys) throws JSONException {
+        if (!demo && !stateReadable) throw new IllegalStateException("Saved forecasts could not be read");
+        JSONObject result = new JSONObject();
+        if (keys == null || keys.length() > 4096) return result.toString();
+        String[] requests = keys.split(",", 51);
+        if (requests.length > 50) return result.toString();
+        if (demo) updateSample(System.currentTimeMillis());
+        EnumMap<Market, InstrumentState> instruments = demo ? sample : live;
+        for (String key : requests) {
+            String[] fields = key.split(":");
+            if (fields.length != 4 || !fields[2].matches("[0-9]{1,16}") || !fields[3].matches("[0-9]{1,16}")) continue;
+            Market market;
+            try {
+                market = Market.valueOf(fields[0]);
+            } catch (IllegalArgumentException invalid) {
+                continue;
+            }
+            InstrumentState instrument = instruments.get(market);
+            if (instrument == null) continue;
+            long reference = Long.parseLong(fields[2]);
+            long issued = Long.parseLong(fields[3]);
+            for (HorizonState state : instrument.horizons.values()) {
+                if (!state.horizon.id.equals(fields[1])) continue;
+                for (Forecast forecast : state.forecasts) {
+                    if (forecast.reference == reference && forecast.issued == issued) {
+                        result.put(key, new JSONObject().put("status", forecast.status).put("actual", forecast.actual));
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        return result.toString();
+    }
+
     public synchronized String snapshot(boolean demo) throws JSONException {
         return snapshot(demo, Market.BTC.name());
     }
 
     public synchronized String snapshot(boolean demo, String focus) throws JSONException {
         long now = System.currentTimeMillis();
-        if (demo && (sample.isEmpty() || now / Market.MINUTE != demoAt / Market.MINUTE)) {
-            for (Market market : Market.values()) sample.put(market, Demo.build(market, now));
-            demoAt = now;
-        }
+        if (demo) updateSample(now);
         JSONArray markets = new JSONArray();
         for (InstrumentState instrument : (demo ? sample : live).values()) {
             markets.put(instrument.view(now, instrument.market.name().equals(focus)));

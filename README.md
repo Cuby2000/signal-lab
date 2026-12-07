@@ -75,12 +75,19 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - **Model → Validation → Learning from live outcomes** shows lessons used, the change in the adaptive odds for the latest lesson, and matched Brier scores. The live-trained combination contributes to displayed odds after it beats the incumbent and 50–50 odds on enough separate live windows.
 - The original directional learner discounts overlapping windows. A one-hour return lesson can wait for a late minute entry candle instead of losing the window.
 
+## Signal Lab 2.3
+
+- The Watchlist combines search, pinned markets, and forecast status filters. Overview shows the nearest forecast deadlines for pins and the selected market's quote, candle, and headline timestamps.
+- **Model → Saved forecasts** keeps the original forecast and a private note on this device. Outcomes update from the retained forecast history. **Guess the close** uses cached prices to run a historical chart challenge and keep a local streak.
+- **Paper → Paper trading recap** filters the latest 35 closed trades by market, direction, and result, then exports the matching rows as a spreadsheet-ready CSV.
+- Pins, filters, bookmarks, and practice scores stay in the app's local workspace across in-place updates. Sample and live bookmarks and practice scores have separate records.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.
 
 Set `SIGNAL_PREVIOUS_APK` to an older release APK to verify that the new build uses its signing certificate.
 
-For the preview, set `JSON_JAR` to an `org.json:json:20250517` JAR and run `scripts/preview.sh 3000`, then open the local HTTP service on port 3000. The Java model in `core/` is shared between the preview and APK.
+For the preview, set `JSON_JAR` to an `org.json:json:20250517` JAR and run `scripts/preview.sh 3000`, then open the loopback HTTP service at `http://127.0.0.1:3000`. The Java model in `core/` is shared between the preview and APK.
 
 To check training checkpoints, future-price isolation, and score eligibility, compile `core/src` and `core/test` with the same JSON JAR and run `com.signallab.core.TrainingCheck` with JVM assertions enabled.
