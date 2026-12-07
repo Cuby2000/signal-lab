@@ -31,8 +31,27 @@ const oddsUp = (forecast) => `${(forecast.probability * 100).toFixed(1)}% up`;
 const confidenceValue = (forecast) => Math.max(forecast.probability, 1 - forecast.probability);
 const confidence = (forecast) => percent(confidenceValue(forecast));
 const neutralForecast = (forecast) => !forecast || forecast.signal === "neutral";
-const forecastLabel = (forecast) => neutralForecast(forecast) ? "No clear call" :
-  `${confidence(forecast)} ${forecast.signal === "up" ? "up" : "down"}`;
+const signalLabel = forecast => neutralForecast(forecast) ? "Call withheld" :
+  forecast.signal === "up" ? "Upside call" : "Downside call";
+const oddsLabel = forecast => forecast.probability === .5 ? "50–50 odds" :
+  `${(100 * confidenceValue(forecast)).toFixed(1)}% ${forecast.probability > .5 ? "up" : "down"}`;
+
+function cutoffText(gate) {
+  return `${Number((100 * gate).toFixed(1))}%`;
+}
+
+function holdReason(forecast) {
+  if (forecast.marketSpike) return "Unusual price and volume held back the call.";
+  if (Number.isFinite(forecast.gate) && confidenceValue(forecast) < forecast.gate) return `Below the ${cutoffText(forecast.gate)} call cutoff.`;
+  const minimum = forecast.minimumGateChecks || 42;
+  if (Number.isFinite(forecast.gateChecks)) {
+    if (forecast.gateChecks < minimum) {
+      return `${forecast.gateChecks} of at least ${minimum} ${mode === "demo" ? "sample" : "independent"} checks available at issuance.`;
+    }
+    return `The previous ${forecast.gateChecks} checks failed to establish a reliable call cutoff.`;
+  }
+  return "This forecast has no verified call cutoff. See Model → Validation for the available evidence.";
+}
 const trainingMethods = { ADAPTIVE: "Adaptive model", UP_RATE: "Recent up rate", NEUTRAL: "50–50 baseline" };
 const sortOptions = {
   confidence: "Highest confidence", low: "Lowest confidence", name: "Name A–Z",
@@ -335,10 +354,10 @@ function renderChart(asset) {
   const minuteLabel = state.minuteRefreshing ? "Checking minute candles…" : asset.minuteUnavailable ?
     "Minute feed unavailable · Saved candles" : lastMinute ? `Latest minute close ${clock.format(lastMinute[0])}` : "Waiting for minute candles";
   const forecast = chartForecast(asset);
-  const overlay = forecast ? ` ${forecastLabel(forecast)} at ${timestamp.format(forecast.target)}.` : "";
+  const overlay = forecast ? ` ${mode === "demo" ? "Sample" : "Model"} odds ${oddsUp(forecast)} at ${timestamp.format(forecast.target)}. ${signalLabel(forecast)}.` : "";
   const metrics = forecast ? `<div class="chart-forecast-metrics">
     <div><small>${forecast.directEstimate ? "Learned close estimate" : Number.isFinite(forecast.estimate) ? "Estimated close" : "Reference close"}</small><strong>${money(forecast.estimate ?? forecast.price)}</strong>${estimatedMove(forecast)}</div>
-    <div><small>Direction</small><strong>${forecastLabel(forecast)}</strong>${neutralForecast(forecast) ? `<span>${percent(forecast.probability)} model odds of up</span>` : ""}</div>
+    <div><small>${mode === "demo" ? "Sample odds" : "Model odds"}</small><strong>${oddsUp(forecast)}</strong><span>${signalLabel(forecast)}</span></div>
     <div><small>Target close</small><strong>${timestamp.format(forecast.target)}</strong><span data-countdown="${forecast.target}">${forecastRemaining(forecast.target)}</span></div>
   </div>` : '<p class="chart-forecast-metrics chart-forecast-empty">Waiting for an active forecast at this horizon.</p>';
   return `<section class="panel chart-panel" aria-label="${escapeText(asset.name)} price chart">
@@ -354,6 +373,7 @@ function renderChart(asset) {
         ${escapeText(item.label)}${available && !neutralForecast(item.forecast) ? `<small>${confidence(item.forecast)}</small>` : ""}</button>`;
     }).join("")}</div></div>
     ${metrics}
+    ${forecast && neutralForecast(forecast) ? `<p class="chart-call-note">${icon("info")}${holdReason(forecast)}</p>` : ""}
     ${Number.isFinite(forecast?.lower) && Number.isFinite(forecast?.upper) ? `<p class="chart-interval">${icon("insights")}<strong>${forecast.directEstimate ? "Learned 80% range" : "80% estimated range"}</strong><span>${money(forecast.lower)}–${money(forecast.upper)}</span></p>` : ""}
     ${mode === "live" && asset.fresh && asset.kind === "crypto" && Number.isFinite(asset.quote?.spreadBps) ? `<p class="section-note">Coinbase spread ${asset.quote.spreadBps.toFixed(1)} bps${Number.isFinite(asset.quote.crossVenueBps) && Date.now() - asset.quote.secondaryCaptured <= 120_000 ? ` · Kraken divergence ${asset.quote.crossVenueBps.toFixed(1)} bps${Number.isFinite(asset.quote.bookImbalance) ? ` · Kraken best-level imbalance ${Math.round(100 * asset.quote.bookImbalance)}%` : ""}` : " · Secondary check unavailable"}</p>` : ""}
     <div class="chart-frame"><canvas id="main-chart" tabindex="0" role="img" aria-label="${escapeText(asset.name)} price during ${pointLabel}.${escapeText(overlay)} Use arrow keys to inspect prices and the forecast."></canvas><div class="chart-tip" id="chart-tip" hidden></div></div>
@@ -368,7 +388,7 @@ function renderForecast(asset) {
   const forecast = horizon.forecast;
   const selector = state.markets.map((item) =>
     `<option value="${item.symbol}"${item.symbol === asset.symbol ? " selected" : ""}>${escapeText(item.name)} · ${item.symbol}</option>`).join("");
-  const header = `<div class="forecast-head"><div class="forecast-label"><span class="forecast-icon">${icon("stars")}</span>Model forecast</div><span class="horizon">${escapeText(horizon.label)}</span></div>
+  const header = `<div class="forecast-head"><div class="forecast-label"><span class="forecast-icon">${icon("stars")}</span>${mode === "demo" ? "Sample forecast" : "Model forecast"}</div><span class="horizon">${escapeText(horizon.label)}</span></div>
     <label class="forecast-market"><span>Market</span><select id="forecast-market" aria-label="Forecast market">${selector}</select></label>`;
   if (!forecast) {
     const detail = horizon.minute ? (!asset.minuteChart?.length ? "Waiting for completed Coinbase minute candles." :
@@ -402,9 +422,7 @@ function renderForecast(asset) {
   const method = trainingMethods[evidence?.blendMethod];
   const alternative = evidence?.blendMethod === "ADAPTIVE" ? evidence.adaptive :
     evidence?.blendMethod === "UP_RATE" ? evidence.baseline : 0.5;
-  const reason = forecast.marketSpike ? "Unusual price and volume movement triggered an abstention." : neutral ?
-    (Number.isFinite(forecast.gate) ? `Past results require at least ${percent(forecast.gate)} confidence for a directional call.` :
-      "This forecast has no validated threshold for a directional call. See Model → Validation for the evidence.") : liveAdapted ?
+  const reason = neutral ? holdReason(forecast) : liveAdapted ?
     "The live-trained model improved the odds in matched live tests and contributed to this forecast." : blend > 0 && method ?
     `${method} gave ${percent(alternative)} odds of finishing up and supplied ${percent(blend)} of the price signal.` :
     [support, opposition].filter(Boolean).map((factor) =>
@@ -913,29 +931,31 @@ function renderValidation() {
   const live = quality.live || {}, history = quality.historical || {}, test = quality.audit;
   const error = value => Number.isFinite(value) ? value.toFixed(3) : "—";
   const minimum = live.minimumChecks || history.minimumChecks || 42;
-  const liveUsed = live.count >= minimum;
+  const liveUsed = quality.gateUsesLive ?? (live.count >= minimum);
+  const evidenceName = mode === "demo" && liveUsed ? "sample replay" : liveUsed ? "live" : "historical";
   const gateEvidence = liveUsed ? live : history;
   const gate = gateEvidence.threshold;
   const qualified = Number.isFinite(gate);
   const count = gateEvidence.count || 0;
-  const gateLabel = qualified ? percent(gate) : count >= minimum ? "No threshold qualified" : "Gathering evidence";
-  const gateDetail = qualified ? `${liveUsed ? "Live" : "Historical"} evidence · ${count} nonoverlapping checks` :
-    count >= minimum ? `${count} ${liveUsed ? "live" : "historical"} checks did not verify a reliable call threshold.` :
-    `${count} of at least ${minimum} nonoverlapping checks. Live checks replace the historical threshold once enough have settled.`;
+  const gateLabel = qualified ? cutoffText(gate) : count >= minimum ? "No threshold qualified" : "Gathering evidence";
+  const gateDetail = qualified ? `${count} nonoverlapping ${evidenceName} checks` :
+    count >= minimum ? `${count} ${evidenceName} checks did not verify a reliable call threshold.` :
+    `${count} of at least ${minimum} nonoverlapping ${evidenceName} checks.`;
   return `<section class="panel large-panel validation-panel">
     <div class="toolbar"><div><h2>Confidence calibration</h2><p>Forecast probability versus the share of closes that rose.</p></div>
       <div class="filters">${selectMarkets("validation-market", asset.symbol)}
         <select class="filter" id="validation-horizon" aria-label="Validation horizon">${choices.map(item =>
           `<option value="${escapeText(item.id)}"${item.id === horizon.id ? " selected" : ""}>${escapeText(item.label)}</option>`).join("")}</select></div></div>
     <canvas id="calibration-chart" class="calibration-chart" role="img" aria-label="Calibration graph of archived and live predictions"></canvas>
-    <div class="paper-legend calibration-legend"><span>Live · ${live.count || 0}</span><span>Walk-forward · ${history.count || 0}</span><span>Perfect calibration</span></div>
+    <div class="paper-legend calibration-legend"><span>${mode === "demo" ? "Sample replay" : "Live"} · ${live.count || 0}</span><span>Walk-forward · ${history.count || 0}</span><span>Perfect calibration</span></div>
     <div class="validation-cards">
       <div><small>Signal threshold</small><strong>${gateLabel}</strong><span>${gateDetail}</span></div>
-      <div><small>Live 80% range coverage</small><strong>${Number.isFinite(live.coverage) ? `${percent(live.coverage)} · ${live.rangeCount}` : "Waiting for outcomes"}</strong></div>
-      <div><small>Recent live Brier error</small><strong>${error(live.recent)}</strong>${live.drift ? "<span>Higher than earlier results</span>" : ""}</div>
+      <div><small>${mode === "demo" ? "Sample" : "Live"} 80% range coverage</small><strong>${Number.isFinite(live.coverage) ? `${percent(live.coverage)} · ${live.rangeCount}` : "Waiting for outcomes"}</strong></div>
+      <div><small>Recent ${mode === "demo" ? "sample" : "live"} Brier error</small><strong>${error(live.recent)}</strong>${live.drift ? "<span>Higher than earlier results</span>" : ""}</div>
       <div><small>Frozen test Brier error</small><strong>${error(test?.model)}</strong><span>${test?.checks || 0} untouched test windows</span></div>
     </div>
     <p class="batch-note">${test?.cutoff ? `Frozen model cutoff ${timestamp.format(test.cutoff)} · Test through ${timestamp.format(test.end)}` :
+      mode === "demo" ? "Sample replay uses generated prices and outcomes." :
       "A frozen test runs once this horizon has enough historical candles."}</p>
   </section>${renderLiveExperience(quality.experience)}${renderReturnValidation(horizon)}`;
 }
@@ -1783,7 +1803,7 @@ function forecastMark(context, forecast, x, y, [targetX, targetY], divider, top,
   context.fill();
   context.stroke();
 
-  const label = forecastLabel(forecast);
+  const label = oddsLabel(forecast);
   context.font = "800 10px Manrope, sans-serif";
   const pillWidth = context.measureText(label).width + 16;
   const pillX = targetX - pillWidth;

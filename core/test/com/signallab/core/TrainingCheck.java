@@ -39,6 +39,7 @@ public final class TrainingCheck {
         liveCandidateNeedsIndependentEvidence();
         hourlyReturnsWaitForMinuteEntry();
         savedForecastsUseFullExactHistory();
+        sampleCallsUsePriorReplayEvidence();
         System.out.println("Signal Lab training checks passed");
     }
 
@@ -672,6 +673,36 @@ public final class TrainingCheck {
         assert "pending".equals(found.getJSONObject(pending).getString("status"));
         assert new JSONObject(engine.savedForecastOutcomes(true, oldest)).length() == 0;
         assert new JSONObject(engine.savedForecastOutcomes(false, String.join(",", Collections.nCopies(51, oldest)))).length() == 0;
+    }
+
+    private static void sampleCallsUsePriorReplayEvidence() throws Exception {
+        long now = java.time.Instant.parse("2026-12-07T00:49:00Z").toEpochMilli();
+        InstrumentState sample = Demo.build(Market.XRP, now);
+        HorizonState fourHours = sample.horizons.get(Horizon.FOUR_HOURS);
+        Forecast sampleCall = fourHours.latest();
+        assert "up".equals(sampleCall.signal);
+        assert sampleCall.probability > 0.65 && sampleCall.probability < 0.75;
+        assert sampleCall.gate < 1 && sampleCall.gateChecks == fourHours.liveQuality.count();
+        assert sampleCall.gateChecks >= ForecastQuality.MINIMUM_CHECKS;
+        Forecast earliestShown = fourHours.forecasts.get(0);
+        assert earliestShown.gateChecks < sampleCall.gateChecks;
+        assert Forecast.read(sampleCall.json()).gateChecks == sampleCall.gateChecks;
+
+        HorizonState days = sample.horizons.get(Horizon.THIRTY_DAYS);
+        assert days.latest().gateChecks < ForecastQuality.MINIMUM_CHECKS;
+        assert "neutral".equals(days.latest().signal) && days.latest().gate == 1;
+        assert days.view().getJSONObject("quality").getBoolean("gateUsesLive");
+
+        HorizonState live = new HorizonState(Horizon.FOUR_HOURS);
+        Bar reference = sample.bars.get(sample.bars.size() - 1);
+        live.model = fourHours.model;
+        live.issue(Market.XRP, sample.bars, now, sampleCall.features, 0);
+        assert live.latest().reference == reference.at && live.latest().probability > 0.65;
+        assert live.latest().gateChecks == 0 && "neutral".equals(live.latest().signal);
+
+        JSONObject earlierVersion = live.latest().json();
+        earlierVersion.remove("gateChecks");
+        assert Forecast.read(earlierVersion).gateChecks == -1;
     }
 
     private static TrainingProgress monitor(Horizon horizon) {

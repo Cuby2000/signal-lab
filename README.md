@@ -82,6 +82,11 @@ Use **Settings → Learning backup → Export** to save a compressed backup outs
 - **Paper → Paper trading recap** filters the latest 35 closed trades by market, direction, and result, then exports the matching rows as a spreadsheet-ready CSV.
 - Pins, filters, bookmarks, and practice scores stay in the app's local workspace across in-place updates. Sample and live bookmarks and practice scores have separate records.
 
+## Signal Lab 2.3.1
+
+- Sample forecasts now score earlier generated outcomes before qualifying a directional call. The overview shows the model's odds and the call decision separately and explains a withheld call using the evidence recorded at issuance.
+- Live forecasts continue to use their own validation evidence. Sample forecasts and their results stay in Sample data mode.
+
 ## Build locally
 
 With Platform 35, Build-Tools 35.0.0, JDK 17 or later, and `zip` installed, set `ANDROID_HOME` and run `scripts/build-android.sh`. The output is `dist/SignalLab.apk`. The first build in a fresh checkout creates a local signing key. To release an update from a different checkout, reuse the existing key via `SIGNAL_KEYSTORE`, `SIGNAL_KEY_ALIAS`, and `SIGNAL_KEY_PASSWORD`. Keep the signing key and learning backups in private storage outside Git.

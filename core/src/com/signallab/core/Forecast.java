@@ -15,7 +15,7 @@ final class Forecast {
     final ReturnModel.Estimate netReturn, paperReturn;
     final LiveLearning.Prediction experience;
     final double[] features, drivers;
-    final int headlines;
+    final int headlines, gateChecks;
     private final Evidence evidence;
     String status = "pending";
     double actual;
@@ -45,7 +45,8 @@ final class Forecast {
              AdaptiveModel adaptive, ForecastComparison.Preference preference, ForecastQuality live, ForecastQuality historical,
              ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn, long paperCutoff, LiveLearning learner) {
         this(bar, issued, target, features, headlines, model, live, historical, netReturn, paperReturn, paperCutoff,
-            new IssuedCall(new Evidence(model, features, horizon, adaptive, preference), features, learner));
+            new IssuedCall(new Evidence(model, features, horizon, adaptive, preference), features, learner,
+                signalQuality(live, historical)));
     }
 
     private Forecast(Bar bar, long issued, long target, double[] features, int headlines, LearningModel model,
@@ -53,13 +54,13 @@ final class Forecast {
                      long paperCutoff, IssuedCall call) {
         this(bar.at, issued, target, bar.close, call.probability, model.estimateClose(bar.close, call.probability), features,
             model.contributions(features, call.evidence.newsInfluence), headlines, call.evidence,
-            live == null ? 1 : (live.count() >= ForecastQuality.MINIMUM_CHECKS || historical == null ? live.threshold() : historical.threshold()),
+            call.gate, call.gateChecks,
             interval(model.estimateClose(bar.close, call.probability), live, historical), null, netReturn, paperReturn, paperCutoff,
             call.experience);
     }
 
     private Forecast(long reference, long issued, long target, double price, double probability, double estimate,
-                     double[] features, double[] drivers, int headlines, Evidence evidence, double gate,
+                     double[] features, double[] drivers, int headlines, Evidence evidence, double gate, int gateChecks,
                      double[] interval, String savedSignal, ReturnModel.Estimate netReturn, ReturnModel.Estimate paperReturn,
                      long paperCutoff, LiveLearning.Prediction experience) {
         this.reference = reference;
@@ -73,6 +74,7 @@ final class Forecast {
         this.headlines = headlines;
         this.evidence = evidence;
         this.gate = gate;
+        this.gateChecks = gateChecks;
         this.netReturn = netReturn;
         this.paperReturn = paperReturn;
         this.paperCutoff = paperCutoff;
@@ -86,9 +88,18 @@ final class Forecast {
         withNews = evidence == null ? Double.NaN : evidence.withNews;
     }
 
+    static ForecastQuality signalQuality(ForecastQuality live, ForecastQuality historical) {
+        if (live == null || live.count() >= ForecastQuality.MINIMUM_CHECKS || historical == null) return live;
+        return historical;
+    }
+
     private static double[] interval(double estimate, ForecastQuality live, ForecastQuality historical) {
         double[] verified = live == null ? null : live.interval(estimate);
         return verified != null || historical == null ? verified : historical.interval(estimate);
+    }
+
+    void recordQuality(ForecastQuality quality, double close) {
+        quality.add(reference, target, probability, estimate, price, close, lower, upper);
     }
 
     void settle(double close, LearningModel model) {
@@ -127,6 +138,8 @@ final class Forecast {
             .put("lower", Double.isFinite(lower) ? lower : JSONObject.NULL)
             .put("upper", Double.isFinite(upper) ? upper : JSONObject.NULL)
             .put("signal", signal).put("gate", gate < 1 ? gate : JSONObject.NULL).put("marketSpike", marketSpike)
+            .put("gateChecks", gateChecks < 0 ? JSONObject.NULL : gateChecks)
+            .put("minimumGateChecks", ForecastQuality.MINIMUM_CHECKS)
             .put("leaderSignal", features.length > LearningModel.LEADER ? features[LearningModel.LEADER] : 0)
             .put("actual", actual).put("headlines", headlines)
             .put("regime", AdaptiveModel.regimeLabel(features))
@@ -157,7 +170,7 @@ final class Forecast {
         Forecast result = new Forecast(data.getLong("reference"), data.getLong("issued"),
             data.getLong("target"), data.getDouble("price"), data.getDouble("probability"),
             data.optDouble("estimate", Double.NaN), features, drivers,
-            data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")), data.optDouble("gate", 1),
+            data.optInt("headlines"), Evidence.read(data.optJSONObject("evidence")), data.optDouble("gate", 1), data.optInt("gateChecks", -1),
             data.isNull("lower") || data.isNull("upper") ? null : new double[] {data.getDouble("lower"), data.getDouble("upper")},
             data.optString("signal", "neutral"), ReturnModel.Estimate.read(data.optJSONObject("netReturn")),
             ReturnModel.Estimate.read(data.optJSONObject("paperReturn")), data.optLong("paperCutoff"),
@@ -170,13 +183,16 @@ final class Forecast {
     private static final class IssuedCall {
         final Evidence evidence;
         final LiveLearning.Prediction experience;
-        final double probability;
+        final double probability, gate;
+        final int gateChecks;
 
-        IssuedCall(Evidence evidence, double[] features, LiveLearning learner) {
+        IssuedCall(Evidence evidence, double[] features, LiveLearning learner, ForecastQuality quality) {
             this.evidence = evidence;
             double incumbent = evidence.calibrated();
             experience = learner == null ? null : learner.predict(features, incumbent);
             probability = experience == null ? incumbent : experience.probability();
+            gate = quality == null ? 1 : quality.threshold();
+            gateChecks = quality == null ? -1 : quality.count();
         }
     }
 

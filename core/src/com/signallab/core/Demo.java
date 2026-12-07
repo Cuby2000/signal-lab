@@ -102,17 +102,24 @@ final class Demo {
     }
 
     private static void replay(HorizonState state, List<Bar> bars, NewsTimeline timeline) {
-        int horizon = state.horizon.bars;
-        int start = bars.size() - 1 - 13 * horizon;
-        state.model = LearningModel.fit(state.horizon, bars, start, timeline);
-        for (int i = start; i + horizon < bars.size(); i += horizon) {
+        Horizon horizon = state.horizon;
+        int available = (bars.size() - 1 - LearningModel.WARMUP) / horizon.bars;
+        int fitWindows = Math.max(12, available / 3);
+        int replayWindows = Math.max(0, Math.min(96, available - fitWindows));
+        int start = bars.size() - 1 - replayWindows * horizon.bars;
+        int firstShown = bars.size() - 1 - 24 * horizon.bars;
+        ReplaySeries series = new ReplaySeries(horizon.step, bars, timeline);
+        state.model = LearningModel.fit(horizon, series, start);
+        for (int i = start; i + horizon.bars < bars.size(); i += horizon.bars) {
             Bar base = bars.get(i);
-            Bar end = bars.get(i + horizon);
-            NewsTimeline.Signal signal = timeline.knownAt(state.horizon, base.at);
-            Forecast forecast = new Forecast(base, base.at + (state.horizon.minute ? 5_000 : 120_000), end.at,
-                LearningModel.inputs(bars, i, signal.value, state.horizon.minute), signal.count, state.model, state.horizon);
+            Bar end = bars.get(i + horizon.bars);
+            NewsTimeline.Signal signal = series.newsAt(i, horizon);
+            Forecast forecast = new Forecast(base, base.at + (horizon.minute ? 5_000 : 120_000), end.at,
+                series.inputs(i, signal), signal.count, state.model, horizon, null, ForecastComparison.Preference.ORIGINAL,
+                state.liveQuality, null);
+            forecast.recordQuality(state.liveQuality, end.close);
             forecast.settle(end.close, state.model);
-            state.forecasts.add(forecast);
+            if (i >= firstShown) state.forecasts.add(forecast);
         }
     }
 

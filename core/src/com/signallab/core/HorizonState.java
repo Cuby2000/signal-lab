@@ -64,8 +64,7 @@ final class HorizonState {
             if (!forecast.status.equals("pending") || forecast.target > now) continue;
             Bar actual = at(bars, forecast.target);
             if (actual != null) {
-                liveQuality.add(forecast.reference, forecast.target, forecast.probability, forecast.estimate, forecast.price,
-                    actual.close, forecast.lower, forecast.upper);
+                forecast.recordQuality(liveQuality, actual.close);
                 returnQuality.add(forecast, actual.close);
                 prepareExperience();
                 forecast.settle(actual.close, model);
@@ -110,6 +109,7 @@ final class HorizonState {
             .put("adaptive", new JSONObject().put("history", training.comparison())
                 .put("live", liveComparison.view()).put("influence", preference.weight).put("method", preference.method.name()))
             .put("quality", training.qualityView().put("live", liveQuality.view())
+                .put("gateUsesLive", Forecast.signalQuality(liveQuality, training.quality()) == liveQuality)
                 .put("experience", experience == null ? JSONObject.NULL : experience.view()))
             .put("training", training.view()).put("returnModel", training.returns.view(horizon).put("live", returnQuality.view()));
     }
